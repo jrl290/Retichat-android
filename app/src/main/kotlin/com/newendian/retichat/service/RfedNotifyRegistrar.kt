@@ -8,352 +8,266 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import org.json.JSONArray
+import java.io.File
 
 /**
- * Registers this device's FCM "wakeup" relay with rfed: the signed
- * `/notify/register` and `/notify/unregister` requests on [RfedLink]
- * (RFed-spec Link.md), each proved by rfed's msgpack `true`. Before
- * 2026-10-18 they were signed DATA packets to the `rfed.notify.register` /
- * `rfed.notify.unregister` destinations.
+ * This device's wakes (RFed-spec-next `RFed.md` §6): the alias, its wake
+ * address, and the relays registered with the home node. The iOS app has the
+ * same (RfedNotifyRegistrar.swift).
  *
- * Direct port of `Retichat-ios/Retichat/Services/RfedNotifyRegistrar.swift`.
+ * The alias is an identity of its own, made once and kept in the app's private
+ * files: the node and a push bridge know the device only by it, never by its
+ * Device Address (§6.1, §10). Its wake address is `rfed.notify` under it. A
+ * wake is encrypted to the alias and names the node, the message and the
+ * channel (§6.3); the app opens it with the alias (MeshWake, RetichatFcmService).
  *
- * The `relayHex` we send is the rfed-fcm bridge's own rfed.notify
- * destination hash (32 hex chars), loaded from `PushBridgeConfig.json`.
- * With a Bluetooth radio configured, this device's own `rfed.notify` is
- * registered beside it ([registerMeshRelay], MeshWake.kt).
+ * A relay is a row at the node: the wake address, and the push bridge it goes
+ * through, or none (§6.2):
+ *   - through the bridge (`rfed.push`, PushBridgeConfig.json
+ *     `PushBridgeAddress`), once the old-form token removal is proved
+ *     ([FcmTokenRegistrar]);
+ *   - with no bridge, while this device hosts its wake address itself: with a
+ *     mesh radio set up (§6.5; MeshWake.kt).
  *
- * Payload signed-array layout (matches iOS verbatim):
- *   value = msgpack fixarray-3 [str(op), str(relay_hex)|nil, bin(16 channel_hash) | nil]
- *   wire  = msgpack fixarray-3 [bin(value), bin(64) pubkey, bin(64) sig]
+ * The node's hello lists the rows it holds, and [RfedHello] sends only the
+ * differences ([relays], [atHello]).
  *
- * Driven by the rfed.notify.register APP_LINK status callback so we only fire
- * once the persistent link is ACTIVE — never on a 5 s cold-start timeout, and
- * never with app-level retries.  See DESIGN_PRINCIPLES.md §1, §2, §3.
+ * Once, at the first start after the move, the old-version node this device
+ * used is asked in today's form to forget the device's wake registrations
+ * (§11.4; James, 2026-11-24: "Tell it once").
  */
 object RfedNotifyRegistrar {
 
     private const val TAG = "RfedNotify"
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + logEscapedExceptions(TAG))
 
-    private const val REGISTER = "/notify/register"
-    private const val UNREGISTER = "/notify/unregister"
+    /** The alias's identity handle in the stack (0: none loaded). */
+    @Volatile var aliasHandle: Long = 0L
+        private set
 
-    /** One per RFed node (its rfed.link). */
-    private val registrations = HashMap<String, HeldLinkRegistrations>()
+    /** The wake address this run hosts (MeshWake), null when it hosts none. */
+    @Volatile private var hostedWake: ByteArray? = null
 
-    private fun registrationsFor(context: Context, node: String): HeldLinkRegistrations? {
-        val app = context.applicationContext as? RetichatApp ?: return null
-        val dest = RfedLink.destHash(node) ?: return null
-        return synchronized(registrations) {
-            registrations.getOrPut(node) {
-                HeldLinkRegistrations(dest, "rfed", "link", scope, RfedLinkOps(app, node, REGISTER, scope))
+    /** Whether this run hosts its own wake address ([RfedLink.holdsNoLink]). */
+    val hostsMeshRelay: Boolean get() = hostedWake != null
+
+    /** The relays registered at a node in this run, or being registered (node/bridge or "-"), so each goes once. */
+    private val relaysSent = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    // ── The alias (§6.1) ──
+
+    private fun aliasFile(context: Context) = File(context.filesDir, "rfed_alias")
+
+    /** Load the alias, or make it once (kept in the app's private files). */
+    fun loadAlias(context: Context) {
+        if (aliasHandle != 0L) return
+        val file = aliasFile(context)
+        val key = if (file.exists()) {
+            runCatching { file.readBytes() }.getOrNull()?.takeIf { it.size == 64 } ?: run {
+                Log.w(TAG, "the alias could not be read: no wakes this run")
+                return
             }
+        } else {
+            val made = RfedProtocol.newIdentityKey() ?: run {
+                Log.w(TAG, "no alias could be made: no wakes this run")
+                return
+            }
+            runCatching {
+                val partial = File(context.filesDir, "rfed_alias.new")
+                partial.writeBytes(made)
+                if (!partial.renameTo(file)) error("rename failed")
+            }.onFailure {
+                Log.w(TAG, "the new alias was not kept (${it.message}): no wakes this run")
+                return
+            }
+            Log.i(TAG, "a new alias made and kept")
+            made
         }
-    }
-
-    /**
-     * Owe the node this device's LXMF wake registration: sent on a held link
-     * to `rfed.notify.register` once it is established, with its delivery
-     * proof, and owed until then (see [HeldLinkRegistrations]). Already
-     * registered in this process: nothing is sent.
-     */
-    fun registerIfNeeded(context: Context, identityHandle: Long) {
-        val node = rfedNode(context) ?: return
-        val relayHex = relayHexOrNull(context) ?: run {
-            Log.i(TAG, "PushBridgeConfig.json missing or invalid — skipping register")
+        val handle = RetichatBridge.identityFromBytes(key)
+        if (handle == 0L) {
+            Log.w(TAG, "the alias did not load: no wakes this run")
             return
         }
-        val payload = buildSignedPayload(identityHandle, "register", relayHex, channelHash = null) ?: run {
-            Log.w(TAG, "Failed to sign payload")
+        aliasHandle = handle
+        Log.i(TAG, "alias loaded, wake address ${wakeAddress()?.toHex()?.take(8) ?: "?"}")
+    }
+
+    /** The wake address: `rfed.notify` under the alias. */
+    fun wakeAddress(): ByteArray? = aliasHandle.takeIf { it != 0L }?.let { RfedProtocol.wakeAddress(it) }
+
+    /** The stack stopped: its wake address went with it, and the next start loads the alias again. */
+    fun onStackStopped() {
+        if (aliasHandle != 0L) runCatching { RetichatBridge.identityDestroy(aliasHandle) }
+        aliasHandle = 0L
+        hostedWake = null
+        relaysSent.clear()
+    }
+
+    // ── The relays, against the hello (§3.2, §6.2) ──
+
+    /** This device's relays at its home node, as the hello's list 3 has them: `[wake address, bridge or null]`. */
+    fun relays(context: Context): JSONArray {
+        val rows = JSONArray()
+        val wake = wakeAddress()?.toHex() ?: return rows
+        wantedBridge(context)?.let { rows.put(JSONArray().put(wake).put(it.toHex())) }
+        if (hostedWake != null) rows.put(JSONArray().put(wake).put(org.json.JSONObject.NULL))
+        return rows
+    }
+
+    /**
+     * The bridge this device's wakes go through: configured, with a push
+     * token, and the old-form token removed (§11.4). Wanted at the node from
+     * then on, also before this run's registration at the bridge is in:
+     * removing the row at each start until then would leave the device
+     * unwakeable meanwhile.
+     */
+    private fun wantedBridge(context: Context): ByteArray? {
+        val bridge = FcmBridgeHashes.pushBridge(context) ?: return null
+        if (UserPreferences.getFcmDeviceToken(context).isEmpty() || !UserPreferences.isRfedOldTokenRemoved(context)) return null
+        return bridge
+    }
+
+    /**
+     * What the home node's hello says of the relays, brought in step: each row
+     * it has lost registered (`/notify/register` [alias key, bridge]), each it
+     * holds that this device no longer has removed (`/notify/unregister`
+     * [wake address, bridge]).
+     */
+    suspend fun atHello(app: RetichatApp, node: String, register: List<Pair<String, String?>>, unregister: List<Pair<String, String?>>) {
+        for ((wake, bridge) in unregister) {
+            val data = RfedProtocol.request(mapOf("path" to "/notify/unregister", "wake_address" to wake, "bridge" to bridge))
+            val ok = send(app, node, "/notify/unregister", data)
+            Log.i(TAG, "relay ${wake.take(8)} via ${bridge?.take(8) ?: "none"}: ${if (ok) "removed" else "not removed"}")
+        }
+        for ((_, bridge) in register) registerRelay(app, node, bridge?.let { RfedProtocol.bytes(it) })
+    }
+
+    private suspend fun registerRelay(app: RetichatApp, node: String, bridge: ByteArray?) {
+        val key = "$node/${bridge?.toHex() ?: "-"}"
+        val alias = aliasHandle
+        if (alias == 0L || !relaysSent.add(key)) return
+        val aliasKey = RetichatBridge.identityPublicKey(alias) ?: run { relaysSent.remove(key); return }
+        val data = RfedProtocol.request(mapOf("path" to "/notify/register", "alias_key" to aliasKey.toHex(), "bridge" to bridge?.toHex()))
+        val ok = send(app, node, "/notify/register", data)
+        if (!ok) relaysSent.remove(key)
+        Log.i(TAG, "relay via ${bridge?.toHex()?.take(8) ?: "none"}: ${if (ok) "registered" else "not registered"}")
+    }
+
+    private suspend fun send(app: RetichatApp, node: String, path: String, data: ByteArray?): Boolean {
+        data ?: return false
+        val answer = RfedLink.request(app, node, path, data)
+        val (ok, reason) = RfedProtocol.accepted(path, answer)
+        if (!ok) Log.w(TAG, "$path: ${reason ?: "no answer"}")
+        return ok
+    }
+
+    /**
+     * The bridge holds the token in the new form now ([FcmTokenRegistrar]):
+     * the relay through it goes to the home node at once when its last hello
+     * did not list it; otherwise the next hello brings it in step.
+     */
+    fun tokenRegistered(context: Context, bridge: ByteArray) {
+        val app = context.applicationContext as? RetichatApp ?: return
+        val node = RfedLink.normal(UserPreferences.getEffectiveRfedNodeIdentityHash(context))
+        val hello = RfedLink.hello(node) ?: return
+        val wake = wakeAddress()?.toHex() ?: return
+        if (listed(hello, wake, bridge.toHex())) return
+        scope.launch { registerRelay(app, node, bridge) }
+    }
+
+    private fun listed(hello: org.json.JSONObject, wake: String, bridge: String?): Boolean {
+        val rows = hello.optJSONArray("relays") ?: return false
+        return (0 until rows.length()).any { i ->
+            val row = rows.optJSONArray(i) ?: return@any false
+            row.optString(0) == wake && (if (bridge == null) row.isNull(1) else row.optString(1) == bridge)
+        }
+    }
+
+    // ── The own wake address (§6.5, MeshWake.kt) ──
+
+    /**
+     * Host the wake address with a mesh radio set up: proving every packet
+     * that reaches it, each wake opened with the alias and handed to [onWake].
+     * Announced through the radios when it has not been in the last day. Its
+     * relay with no bridge then goes to the node by the hello's differences,
+     * or at once when the hello is in.
+     */
+    fun hostWake(app: RetichatApp, onWake: (String) -> Unit) {
+        val alias = aliasHandle
+        if (hostedWake != null || alias == 0L) return
+        val home = listOfNotNull(RfedLink.destHash(UserPreferences.getEffectiveRfedNodeIdentityHash(app)))
+        if (!RfedProtocol.hostWake(alias, home, onWake)) {
+            Log.w(MeshWake.TAG, "the wake address was not hosted: ${RetichatBridge.lastError()}")
             return
         }
-        val key = "lxmf relay=${relayHex.take(8)} identity=$identityHandle"
-        scope.launch { registrationsFor(context, node)?.owe(key, payload) }
-    }
-
-    /**
-     * Per-channel registration: owed like [registerIfNeeded]. While this
-     * device hosts its own relay ([StackRuntime.meshRelayHex], MeshWake) that
-     * relay is registered for the channel too, so the channel's wakes also
-     * come over the mesh: they follow the channel's push toggle (James,
-     * 2026-11-05).
-     */
-    fun registerForChannel(context: Context, identityHandle: Long, channelHash: ByteArray) {
-        val node = rfedNode(context) ?: return
-        StackRuntime.meshRelayHex?.let { meshRelayHex ->
-            val payload = buildSignedPayload(identityHandle, "register", meshRelayHex, channelHash)
-            if (payload != null) {
-                val key = channelKey(channelHash, meshRelayHex, identityHandle)
-                scope.launch { oweMeshRegistrations(context, node, listOf(key to payload)) }
-            }
+        hostedWake = wakeAddress()
+        if (System.currentTimeMillis() - UserPreferences.getWakeAnnouncedAt(app) >= 24 * 3600 * 1000L) {
+            val went = RfedProtocol.announceWake(alias, null)
+            if (went > 0) UserPreferences.setWakeAnnouncedAt(app, System.currentTimeMillis())
+            Log.i(MeshWake.TAG, "wake address announced on $went interface(s)")
         }
-        val relayHex = relayHexOrNull(context) ?: return
-        val payload = buildSignedPayload(identityHandle, "register", relayHex, channelHash) ?: return
-        scope.launch { registrationsFor(context, node)?.owe(channelKey(channelHash, relayHex, identityHandle), payload) }
+        Log.i(MeshWake.TAG, "wake address ${hostedWake?.toHex()?.take(8) ?: "?"} hosted")
+        val node = RfedLink.normal(UserPreferences.getEffectiveRfedNodeIdentityHash(app))
+        val hello = RfedLink.hello(node) ?: return
+        val wake = hostedWake?.toHex() ?: return
+        if (!listed(hello, wake, null)) scope.launch { registerRelay(app, node, null) }
     }
 
-    private fun channelKey(channelHash: ByteArray, relayHex: String, identityHandle: Long): String =
-        "channel ${channelHash.toHex().take(8)} relay=${relayHex.take(8)} identity=$identityHandle"
+    // ── The old node, told once (§11.4) ──
 
     /**
-     * Per-channel deregistration — best-effort single attempt, for the FCM
-     * bridge's relay and, while it is hosted, this device's own.
+     * At the first start after the move to this standard, the old-version
+     * node this device used, the one chosen in Settings or else today's
+     * default, is asked once to forget its wake registrations, with today's
+     * request kept for just that: `/rfed/notify/clear` on its `rfed.notify`,
+     * signed as today's requests are. Once, whatever comes of it: an answer
+     * that does not come is written in the log.
      */
-    fun deregisterForChannel(context: Context, identityHandle: Long, channelHash: ByteArray) {
-        val node = rfedNode(context) ?: return
-        val relays = listOfNotNull(relayHexOrNull(context), StackRuntime.meshRelayHex)
-        for (relayHex in relays) {
-            val payload = buildSignedPayload(identityHandle, "unregister", relayHex, channelHash) ?: continue
-            scope.launch {
-                // A registration still owed must not go out after this.
-                registrationsFor(context, node)?.forget(channelKey(channelHash, relayHex, identityHandle))
-                logSendResult("channel-unregister", sendOnce(context, node, UNREGISTER, payload))
-            }
-        }
-    }
-
-    /**
-     * Best-effort unregister from an old rfed node (its identity hash) before
-     * switching nodes, and the same for this device's own relay when one is
-     * registered (the next start registers it with the new node).
-     */
-    fun deregisterFrom(context: Context, identityHandle: Long, oldRfedNodeIdentityHex: String) {
-        val node = oldRfedNodeIdentityHex.lowercase().takeIf { RfedLink.destHash(it) != null } ?: return
-        UserPreferences.getMeshWakeRelayHex(context)?.let { meshRelayHex ->
-            val payload = buildSignedPayload(identityHandle, "unregister", meshRelayHex, channelHash = null)
-            if (payload != null) {
-                scope.launch { logSendResult("mesh-unregister-old", sendOnce(context, node, UNREGISTER, payload)) }
-            }
-        }
-        val relayHex = relayHexOrNull(context) ?: return
-        val payload = buildSignedPayload(identityHandle, "unregister", relayHex, channelHash = null) ?: return
-        scope.launch { logSendResult("unregister-old", sendOnce(context, node, UNREGISTER, payload)) }
-    }
-
-    // ---- Mesh wake (MeshWake.kt) ----
-    //
-    // Port of registerMeshRelay / unregisterMeshRelay in
-    // Retichat-ios/Retichat/Services/RfedNotifyRegistrar.swift, with the
-    // relay's channel registrations added (James, 2026-11-05).
-
-    private fun meshKey(relayHex: String, identityHandle: Long): String =
-        "lxmf mesh relay=${relayHex.take(8)} identity=$identityHandle"
-
-    /** One per RFed node: the mesh relay's unregistrations, owed like registrations. */
-    private val meshUnregistrations = HashMap<String, HeldLinkRegistrations>()
-
-    /**
-     * The mesh relay's unregistrations rfed has not answered true yet (key →
-     * payload), and the relay they are for. The saved relay
-     * ([UserPreferences.getMeshWakeRelayHex]) is forgotten once none is left,
-     * so a stop before then unregisters it again at the next start. rfed
-     * answers true to an unregistration of a registration it does not hold,
-     * so one sent twice still ends this.
-     */
-    private val meshUnproved = HashMap<String, ByteArray>()
-    private var meshUnprovedRelayHex: String? = null
-
-    private fun meshUnregistrationsFor(context: Context, node: String): HeldLinkRegistrations? {
-        val app = context.applicationContext as? RetichatApp ?: return null
-        val dest = RfedLink.destHash(node) ?: return null
-        return synchronized(meshUnregistrations) {
-            meshUnregistrations.getOrPut(node) {
-                val ops = ProvedOps(RfedLinkOps(app, node, UNREGISTER, scope)) { payload -> meshUnregistrationProved(app, payload) }
-                HeldLinkRegistrations(dest, "rfed", "link", scope, ops)
-            }
-        }
-    }
-
-    /**
-     * Register this device's own relay (`rfed.notify` under its identity) for
-     * its LXMF wakes, beside the FCM bridge's: RFed wakes every relay a
-     * device registered, so this one gets the wake over the mesh. Also for
-     * each of [channelHashes], the channels whose push toggle is on. Owed to
-     * the node like the FCM relay's registration. Unregistrations of the
-     * relay still owed from before are withdrawn.
-     */
-    fun registerMeshRelay(context: Context, identityHandle: Long, relayHex: String, channelHashes: List<ByteArray>) {
-        val node = rfedNode(context) ?: return
-        val items = meshPayloads("register", identityHandle, relayHex, channelHashes) ?: run {
-            Log.w(TAG, "Failed to sign the mesh relay payload")
+    fun tellOldNodeOnce(context: Context, identityHandle: Long) {
+        if (UserPreferences.isRfedOldNodeTold(context)) return
+        UserPreferences.setRfedOldNodeTold(context, true)
+        val chosen = UserPreferences.getRfedNodeIdentityHash(context)
+        val old = chosen.ifEmpty { UserPreferences.TODAYS_DEFAULT_RFED_NODE_IDENTITY_HASH }
+        val dest = RfedChannelClient.rfedDestHash(old, "rfed", listOf("notify"))?.let { FcmTokenRegistrar.hexToBytes(it) }
+        val payload = todaysSignedClear(identityHandle)
+        if (dest == null || payload == null) {
+            Log.w(TAG, "the old node ${old.take(8)} could not be told")
             return
         }
-        synchronized(meshUnproved) {
-            meshUnproved.clear()
-            meshUnprovedRelayHex = null
-        }
-        scope.launch { oweMeshRegistrations(context, node, items) }
-    }
-
-    /**
-     * Unregister the mesh relay from the current node (no Bluetooth radio is
-     * configured any more), for its LXMF wakes and for each of
-     * [channelHashes], owed until rfed answers true; then the saved relay is
-     * forgotten.
-     */
-    fun unregisterMeshRelay(context: Context, identityHandle: Long, relayHex: String, channelHashes: List<ByteArray>) {
-        val node = rfedNode(context) ?: return
-        val items = meshPayloads("unregister", identityHandle, relayHex, channelHashes) ?: run {
-            Log.w(TAG, "Failed to sign the mesh relay payload")
-            return
-        }
-        synchronized(meshUnproved) {
-            meshUnproved.clear()
-            items.forEach { (key, payload) -> meshUnproved[key] = payload }
-            meshUnprovedRelayHex = relayHex
-        }
+        Log.i(TAG, "telling the old node ${old.take(8)} once to forget this device's wakes")
         scope.launch {
-            // A registration still owed must not go out after this.
-            val registrations = registrationsFor(context, node)
-            items.forEach { (key, _) -> registrations?.forget(key) }
-            val unregistrations = meshUnregistrationsFor(context, node) ?: return@launch
-            for ((key, payload) in items) {
-                // Delivered in an earlier round of this process: owed again.
-                unregistrations.forget(key)
-                unregistrations.owe(key, payload)
-            }
+            val answer = ConnectionStateManager.appLinkSend(dest, "rfed", "notify", "/rfed/notify/clear", payload)
+            ConnectionStateManager.closeAppLink(dest)
+            val forgot = answer != null && answer.size == 1 && answer[0] == 0xc3.toByte()
+            Log.i(TAG, "the old node ${old.take(8)} ${if (forgot) "forgot this device's wakes" else "did not answer true; not asked again"}")
         }
     }
 
-    /** The LXMF registration (or unregistration) and one per channel, key → signed payload; null if one could not be signed. */
-    private fun meshPayloads(
-        operation: String,
-        identityHandle: Long,
-        relayHex: String,
-        channelHashes: List<ByteArray>,
-    ): List<Pair<String, ByteArray>>? {
-        val lxmf = buildSignedPayload(identityHandle, operation, relayHex, channelHash = null) ?: return null
-        val channels = channelHashes.map { channelHash ->
-            val payload = buildSignedPayload(identityHandle, operation, relayHex, channelHash) ?: return null
-            channelKey(channelHash, relayHex, identityHandle) to payload
-        }
-        return listOf(meshKey(relayHex, identityHandle) to lxmf) + channels
-    }
-
-    /** Owe [items] as registrations; an unregistration of the same key still owed is withdrawn first, so it cannot go out after them. */
-    private suspend fun oweMeshRegistrations(context: Context, node: String, items: List<Pair<String, ByteArray>>) {
-        val unregistrations = meshUnregistrationsFor(context, node)
-        items.forEach { (key, _) -> unregistrations?.forget(key) }
-        val registrations = registrationsFor(context, node) ?: return
-        for ((key, payload) in items) registrations.owe(key, payload)
-    }
-
-    /** rfed answered true to one of the mesh relay's unregistrations: forget the relay once all are. */
-    private fun meshUnregistrationProved(context: Context, payload: ByteArray) {
-        val relayHex = synchronized(meshUnproved) {
-            val key = meshUnproved.entries.firstOrNull { it.value.contentEquals(payload) }?.key ?: return
-            meshUnproved.remove(key)
-            if (meshUnproved.isNotEmpty()) return
-            meshUnprovedRelayHex.also { meshUnprovedRelayHex = null } ?: return
-        }
-        if (UserPreferences.getMeshWakeRelayHex(context) == relayHex) {
-            UserPreferences.setMeshWakeRelayHex(context, null)
-        }
-        Log.i(TAG, "Own relay ${relayHex.take(8)} unregistered from RFed; forgotten")
-    }
-
-    /** [HeldLinkOps] that also tells [proved] each payload rfed answered true. Port of `ProvedOps` in the iOS registrar. */
-    private class ProvedOps(
-        private val ops: HeldLinkOps,
-        private val proved: (ByteArray) -> Unit,
-    ) : HeldLinkOps by ops {
-        override suspend fun sendData(destHash: ByteArray, app: String, aspectsCsv: String, payload: ByteArray): Boolean {
-            val ok = ops.sendData(destHash, app, aspectsCsv, payload)
-            if (ok) proved(payload)
-            return ok
-        }
-    }
-
-    // ---- Internal ----
-
-    /// Single attempt: one request on the node's rfed.link, proved by its `true`.
-    /// // NEVER REMOVE EVER — see DESIGN_PRINCIPLES.md §1
-    private suspend fun sendOnce(context: Context, node: String, path: String, payload: ByteArray): Boolean {
-        val app = context.applicationContext as? RetichatApp ?: return false
-        val answer = RfedLink.request(app, node, path, payload)
-        return answer != null && answer.size == 1 && answer[0] == 0xc3.toByte()
-    }
-
-    private fun logSendResult(kind: String, delivered: Boolean) {
-        if (delivered) Log.i(TAG, "$kind: rfed answered true")
-        else Log.w(TAG, "$kind: no true from rfed within budget")
-    }
-
-    /** The configured RFed node's identity hash, lowercased, or null when there is none. */
-    private fun rfedNode(context: Context): String? =
-        UserPreferences.getEffectiveRfedNodeIdentityHash(context).lowercase()
-            .takeIf { it.isNotEmpty() && RfedLink.destHash(it) != null }
-
-    private fun relayHexOrNull(context: Context): String? {
-        return FcmBridgeHashes.relayHex(context)
+    /** Today's signed clear: `[bin value, bin public key, bin signature]`, the value the msgpack `["clear", nil, nil]`. */
+    private fun todaysSignedClear(identityHandle: Long): ByteArray? {
+        val value = byteArrayOf(0x93.toByte(), 0xa5.toByte()) + "clear".toByteArray() + byteArrayOf(0xc0.toByte(), 0xc0.toByte())
+        val pubkey = RetichatBridge.identityPublicKey(identityHandle) ?: return null
+        val sig = RetichatBridge.identitySign(identityHandle, value) ?: return null
+        fun bin(d: ByteArray) = byteArrayOf(0xc4.toByte(), d.size.toByte()) + d
+        return byteArrayOf(0x93.toByte()) + bin(value) + bin(pubkey) + bin(sig)
     }
 
     /**
-     * Build the msgpack-3 signed payload:
-     *   value = fixarray-3 [str(op), str(relayHex)|nil, bin(16) channelHash | nil]
-     *   wire  = fixarray-3 [bin(value), bin(64) pubkey, bin(64) sig]
+     * The user chose another node in Settings: the one given up is told to
+     * forget this device (`/forget`, §3.6). The next start registers at the
+     * new one by its hello.
      */
-    private fun buildSignedPayload(
-        identityHandle: Long,
-        operation: String,
-        relayHex: String?,
-        channelHash: ByteArray?,
-    ): ByteArray? {
-        val value = ArrayList<Byte>(80)
-        value.add(0x93.toByte())                     // fixarray-3
-        val opBytes = operation.toByteArray()
-        value.add((0xa0 or opBytes.size).toByte())
-        value.addAll(opBytes.toList())
-        if (relayHex != null) {
-            val relayBytes = relayHex.toByteArray()
-            when {
-                relayBytes.size <= 31 -> value.add((0xa0 or relayBytes.size).toByte())
-                relayBytes.size <= 0xff -> {
-                    value.add(0xd9.toByte())
-                    value.add(relayBytes.size.toByte())
-                }
-                else -> {
-                    value.add(0xda.toByte())
-                    value.add(((relayBytes.size shr 8) and 0xff).toByte())
-                    value.add((relayBytes.size and 0xff).toByte())
-                }
-            }
-            value.addAll(relayBytes.toList())
-        } else {
-            value.add(0xc0.toByte())
+    fun deregisterFrom(context: Context, oldNodeHex: String) {
+        val app = context.applicationContext as? RetichatApp ?: return
+        val node = RfedLink.normal(oldNodeHex)
+        val data = RfedProtocol.request(mapOf("path" to "/forget")) ?: return
+        scope.launch {
+            val ok = send(app, node, "/forget", data)
+            Log.i(TAG, "/forget at the node given up ${node.take(8)}: ${if (ok) "forgotten" else "not answered true"}")
         }
-        if (channelHash != null) {
-            value.add(0xc4.toByte())
-            value.add(channelHash.size.toByte())
-            value.addAll(channelHash.toList())
-        } else {
-            value.add(0xc0.toByte())                 // nil
-        }
-        val valueBytes = value.toByteArray()
-        val pubkey = RetichatBridge.identityPublicKey(identityHandle) ?: return null
-        val sig = RetichatBridge.identitySign(identityHandle, valueBytes) ?: return null
-        return msgpackFixarray3Bin(valueBytes, pubkey, sig)
     }
 
-    private fun msgpackFixarray3Bin(a: ByteArray, b: ByteArray, c: ByteArray): ByteArray {
-        val out = ArrayList<Byte>(3 + 2 * 3 + a.size + b.size + c.size)
-        out.add(0x93.toByte())
-        for (item in listOf(a, b, c)) {
-            if (item.size <= 0xff) {
-                out.add(0xc4.toByte()); out.add(item.size.toByte())
-            } else {
-                out.add(0xc5.toByte())
-                out.add(((item.size shr 8) and 0xff).toByte())
-                out.add((item.size and 0xff).toByte())
-            }
-            out.addAll(item.toList())
-        }
-        return out.toByteArray()
-    }
-
-    private fun ByteArray.toHex(): String =
-        joinToString("") { "%02x".format(it) }
+    private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it) }
 }
-

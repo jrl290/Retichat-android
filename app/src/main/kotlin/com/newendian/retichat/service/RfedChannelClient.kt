@@ -451,23 +451,12 @@ class RfedChannelClient(
 
         val rfedNode = linkNode(entity.rfedNodeIdentityHashHex)
         if (rfedNode != null && identityHandle != 0L) {
-            val pubkey = RetichatBridge.identityPublicKey(identityHandle)
-            val sig = RetichatBridge.identitySign(identityHandle, channelHashBytes)
-            val payload = if (pubkey != null && sig != null) {
-                msgpackSigned(channelHashBytes, pubkey, sig)
-            } else {
-                msgpackBin(channelHashBytes)
+            // RFed-spec-next RFed.md §4.1: `/channel/unsubscribe` with the
+            // channel alone; the caller is the link's identity. Its wake flag
+            // goes with it.
+            RfedProtocol.request(mapOf("path" to "/channel/unsubscribe", "channel" to channelHashBytes.toHex()))?.let { payload ->
+                runCatching { RfedLink.request(app, rfedNode, "/channel/unsubscribe", payload) }
             }
-            runCatching {
-                // Single-shot via the AppLinks readiness gate plus a
-                // transient authenticated request — no path-poll, no retries.
-                RfedLink.request(app, rfedNode, "/channel/unsubscribe", payload)
-            }
-        }
-
-        // Per-channel push deregistration (fire-and-forget).
-        if (identityHandle != 0L) {
-            RfedNotifyRegistrar.deregisterForChannel(appContext, identityHandle, channelHashBytes)
         }
 
         channelDao.deleteMessagesForChannel(channelId)
@@ -620,260 +609,127 @@ class RfedChannelClient(
         }
     }
 
-    // ── Per-channel push toggle (mirrors iOS RfedChannelClient.enable/disableChannelPush) ──
+    // ── Per-channel push toggle: the subscription's wake flag (§4.1) ──
 
     /**
-     * Enable push wakeups for a channel: persist the pref and register with rfed.notify
-     * so the rfed node will fire a silent push for every new message in this channel.
-     * While this device hosts its own relay (MeshWake.kt) the registrar registers that
-     * one for the channel too, so its wakes also come over the mesh.
+     * Enable push wakeups for a channel: persist the pref, and the channel's
+     * subscription takes the wake flag (RFed-spec-next RFed.md §4.1: "wake me
+     * for a post I could not be given live"). A node not reached now gets it
+     * at its next hello, whose differences send the flag it lacks (RfedHello).
      */
     suspend fun enableChannelPush(channelHashHex: String): Boolean = withContext(Dispatchers.IO) {
         UserPreferences.setChannelPushEnabled(appContext, channelHashHex, true)
-        val identityHandle = StackRuntime.identityHandle
-        if (identityHandle == 0L) return@withContext false
-        val channelHashBytes = FcmTokenRegistrar.hexToBytes(channelHashHex) ?: return@withContext false
-        // Fire-and-forget — RfedNotifyRegistrar drives the actual send via
-        // the rfed.notify APP_LINK status callback (no blocking, no retry).
-        RfedNotifyRegistrar.registerForChannel(appContext, identityHandle, channelHashBytes)
-        true
+        setWakeFlag(channelHashHex)
     }
 
-    /**
-     * Disable push wakeups for a channel: persist the pref and deregister from rfed.notify.
-     */
+    /** Disable push wakeups for a channel: persist the pref, and the subscription drops the wake flag. */
     suspend fun disableChannelPush(channelHashHex: String): Boolean = withContext(Dispatchers.IO) {
         UserPreferences.setChannelPushEnabled(appContext, channelHashHex, false)
-        val identityHandle = StackRuntime.identityHandle
-        if (identityHandle == 0L) return@withContext false
-        val channelHashBytes = FcmTokenRegistrar.hexToBytes(channelHashHex) ?: return@withContext false
-        RfedNotifyRegistrar.deregisterForChannel(appContext, identityHandle, channelHashBytes)
-        true
+        setWakeFlag(channelHashHex)
     }
 
-    /**
-     * Re-register per-channel rfed.notify for every channel that has push enabled,
-     * so wakeups resume after app/process restart. Mirrors iOS
-     * `resubscribePersistedChannels` push-reregister loop.
-     * Safe to call once the stack identity is ready.
-     */
-    suspend fun reregisterChannelPushOnStart() = withContext(Dispatchers.IO) {
+    /** Subscribing again with the push setting changes the wake flag at the node (§4.1). */
+    private suspend fun setWakeFlag(channelHashHex: String): Boolean {
         val identityHandle = StackRuntime.identityHandle
-        if (identityHandle == 0L) return@withContext
-        val enabledIds = UserPreferences.getChannelPushEnabled(appContext)
-        if (enabledIds.isEmpty()) return@withContext
-        for (id in enabledIds) {
-            val channelHashBytes = FcmTokenRegistrar.hexToBytes(id) ?: continue
-            RfedNotifyRegistrar.registerForChannel(appContext, identityHandle, channelHashBytes)
+        if (identityHandle == 0L) return false
+        val channel = channelDao.findById(channelHashHex.lowercase()) ?: return false
+        val channelHashBytes = FcmTokenRegistrar.hexToBytes(channel.id) ?: return false
+        val rfedNode = linkNode(channel.rfedNodeIdentityHashHex) ?: return false
+        return runCatching { subscribeOnServer(channelHashBytes, rfedNode, identityHandle) }
+            .onFailure { Log.w(TAG, "wake flag of '${channel.channelName}' not set now: ${it.message}; its next hello sends it") }
+            .isSuccess
+    }
+
+    // ── What a hello lists (RfedHello) ──
+
+    /** What this device has subscribed at [nodeHex], each channel with its wake flag (its push setting), for the hello's differences (§3.2). */
+    suspend fun registrations(nodeHex: String): org.json.JSONArray = withContext(Dispatchers.IO) {
+        val node = RfedLink.normal(nodeHex)
+        val rows = org.json.JSONArray()
+        for (channel in channelDao.activeChannels()) {
+            if (RfedLink.normal(channel.rfedNodeIdentityHashHex) != node) continue
+            rows.put(org.json.JSONArray().put(channel.id.lowercase())
+                .put(UserPreferences.isChannelPushEnabled(appContext, channel.id)))
         }
+        rows
     }
 
-    /** Has the cold-start re-subscribe fired this process lifetime? */
-    @Volatile private var didResubscribeOnActive = false
+    /** `/channel/subscribe` for a channel this device has at [nodeHex] that the hello lists without it, or with another wake flag. */
+    suspend fun subscribeListed(channelHex: String, nodeHex: String): Boolean = withContext(Dispatchers.IO) {
+        val identityHandle = StackRuntime.identityHandle
+        val channelHashBytes = FcmTokenRegistrar.hexToBytes(channelHex) ?: return@withContext false
+        runCatching { subscribeOnServer(channelHashBytes, RfedLink.normal(nodeHex), identityHandle) }
+            .onSuccess { Log.i(TAG, "${channelHex.take(8)} subscribed at ${nodeHex.take(8)}: the hello did not list it so") }
+            .onFailure { Log.w(TAG, "${channelHex.take(8)} not subscribed at ${nodeHex.take(8)}: ${it.message}") }
+            .isSuccess
+    }
+
+    /** `/channel/unsubscribe` for a channel the hello lists that this device no longer has at [nodeHex]. */
+    suspend fun unsubscribeListed(channelHex: String, nodeHex: String): Boolean = withContext(Dispatchers.IO) {
+        val payload = RfedProtocol.request(mapOf("path" to "/channel/unsubscribe", "channel" to channelHex))
+            ?: return@withContext false
+        val answer = RfedLink.request(app, nodeHex, "/channel/unsubscribe", payload)
+        val (ok, reason) = RfedProtocol.accepted("/channel/unsubscribe", answer)
+        Log.i(TAG, "${channelHex.take(8)} at ${nodeHex.take(8)}, listed but left here: ${if (ok) "unsubscribed" else "not unsubscribed (${reason ?: "no answer"})"}")
+        ok
+    }
+
+    /** The posts the hello says wait under a channel this device has (§3.2, list 4), page after page while more wait. */
+    suspend fun pullListed(channelHex: String) {
+        val channel = channelDao.findById(channelHex.lowercase()) ?: return
+        pullPages(listOf(channel), "the hello listed")
+    }
 
     /**
-     * The start's re-subscription, owed when RFed was not reachable yet over a slow
-     * route ([scheduleResubscribeOnRfedChannelActive]). Whoever takes it runs it: the
-     * start itself if RFed is reachable after all, else the next rfed.link ACTIVE edge
-     * ([onRfedLinkActive]), through the same distro-first gate ([resubscribeOwedOnLinkActive]).
+     * §11.1: a channel on a node that announces an old version moves to this
+     * device's node, where the transition sync brings its posts (§11.2; the
+     * plan's §5, "Their channels"). Its node is changed here only, and the
+     * home node's hello subscribes it there.
      */
-    private val resubscribeOwed = java.util.concurrent.atomic.AtomicBoolean(false)
+    suspend fun moveChannels(offOldNode: String) = withContext(Dispatchers.IO) {
+        val old = RfedLink.normal(offOldNode)
+        val home = RfedLink.normal(UserPreferences.getEffectiveRfedNodeIdentityHash(appContext))
+        if (old == home) return@withContext
+        val moving = channelDao.activeChannels().filter { RfedLink.normal(it.rfedNodeIdentityHashHex) == old }
+        if (moving.isEmpty()) return@withContext
+        for (channel in moving) channelDao.upsert(channel.copy(rfedNodeIdentityHashHex = home))
+        Log.i(TAG, "${moving.size} channel(s) on the old-version node ${old.take(8)} moved to this device's node ${home.take(8)}")
+        reconfigureChannelStreams()
+        RfedLink.destHash(home)?.let { dest -> if (RfedLink.isActive(home)) RfedProtocol.helloAgain(dest) }
+    }
 
     /**
-    * Re-subscribe to persisted channels once the rfed node is reachable.
-    * The historical name is retained for call-site stability, but the
-    * readiness gate now mirrors iOS: path reachability, not a held
-    * rfed.channel APP_LINK.
-     *
-     * Direct port of iOS `scheduleResubscribeOnRfedChannelActive`.
-     *
+     * At a start, hold the link to each subscribed channel's node: its hello
+     * brings the node and this device in step (RfedHello), the Distro's queue
+     * first (DESIGN_PRINCIPLES §5), and nothing is sent per channel. Over a
+     * slow route the links are not held (RfedLink.holdsNoLink): the next link
+     * opened for a request says the hello, or a wake does.
      * // NEVER REMOVE EVER — see DESIGN_PRINCIPLES.md §1
-     * Calling [resubscribePersistedChannels] eagerly at boot violates §1:
-     * the inner [ConnectionStateManager.appLinkSend] would assert that
-     * rfed.channel reaches ACTIVE inside 5 s, but multi-hop link
-     * establishment routinely takes longer on cold start.  The fix is to
-     * NOT send until the link is observed ACTIVE — the §1 budget then
-     * always applies to a link that is already up.  No fail-state in code,
-     * no app-level retries.
      */
     suspend fun scheduleResubscribeOnRfedChannelActive(superseded: () -> Boolean = { false }) = withContext(Dispatchers.IO) {
-        // Every return is said (the truth rule): the start's gate (DistroFirst)
-        // only lets this run, and until 2026-10-10 each return below but the
-        // last was silent, so the log could show the gate's release and then
-        // no re-subscription with no word why.
-        val identityHandle = StackRuntime.identityHandle
-        if (identityHandle == 0L) {
-            Log.w(TAG, "Persisted channels not re-subscribed at this start: the stack is not running")
-            return@withContext
-        }
-        if (didResubscribeOnActive) {
-            Log.i(TAG, ALREADY_RESUBSCRIBED)
-            return@withContext
-        }
+        if (StackRuntime.identityHandle == 0L || superseded()) return@withContext
         val channels = channelDao.activeChannels()
         if (channels.isEmpty()) {
-            Log.i(TAG, "No persisted channels to re-subscribe at this start")
+            Log.i(TAG, "No persisted channels at this start")
             return@withContext
         }
-        if (ConnectionStateManager.rfedRouteIsSlow(appContext)) {
-            // Over a slow route (DESIGN_PRINCIPLES §1, "LoRa connections") there is no
-            // 5 s wait: RFed answers over LoRa in its own time. The re-subscription is
-            // owed, and runs now if RFed is reachable, else on the rfed.link's next
-            // ACTIVE edge ([onRfedLinkActive]). Owed first, then checked: an edge that
-            // comes between the two still finds it. Until 2026-11-13 this waited 5 s on
-            // every route, and a phone on LoRa re-subscribed no channel in the whole run.
-            resubscribeOwed.set(true)
-            if (!ConnectionStateManager.rfedReachableNow()) {
-                Log.i(TAG, "RFed not reachable yet over a slow route: ${channels.size} persisted channel(s) re-subscribed when the rfed.link comes up")
-                return@withContext
-            }
-            if (!resubscribeOwed.compareAndSet(true, false)) {
-                Log.i(TAG, "The rfed.link came up while this start checked RFed: its ACTIVE edge re-subscribes the ${channels.size} persisted channel(s)")
-                return@withContext
-            }
-        } else if (!ConnectionStateManager.waitForRfedReachable(timeoutMs = 5_000L)) {
-            // Said, never silent: until 2026-10-10 this returned without a word.
-            Log.w(TAG, "RFed node not reachable within 5 s: ${channels.size} persisted channel(s) not re-subscribed at this start")
-            return@withContext
-        }
-        if (superseded()) {
-            // The stack was restarted while this waited: the new stack's start
-            // pulls the distro queue first and re-subscribes on its own (DistroFirst).
-            Log.i(TAG, "The stack was stopped while this start waited for RFed: ${channels.size} persisted channel(s) not re-subscribed by it; the stack's next start runs its own distro pull before its re-subscription")
-            return@withContext
-        }
-        if (didResubscribeOnActive) {
-            Log.i(TAG, ALREADY_RESUBSCRIBED)
-            return@withContext
-        }
-        didResubscribeOnActive = true
-        Log.i(TAG, "rfed reachable — re-subscribing persisted channels")
-        resubscribePersistedChannels()
-    }
-
-    /**
-     * Re-call `/rfed/subscribe` for every persisted channel after process
-     * start. Mirrors iOS `resubscribePersistedChannels`.
-     *
-     * The subscription state on the rfed node MUST include this subscriber
-     * for fanout/delivery to reach us; without this, channel messages from
-     * peers will never arrive (the node either lost our subscription on
-     * restart or never had it for this session).
-     *
-    * Caller MUST only invoke this when the rfed node is already reachable
-    * (use [scheduleResubscribeOnRfedChannelActive] at boot). Best-effort:
-    * failures are logged and swallowed.
-     */
-    suspend fun resubscribePersistedChannels() = withContext(Dispatchers.IO) {
-        val identityHandle = StackRuntime.identityHandle
-        if (identityHandle == 0L) return@withContext
-        val channels = channelDao.activeChannels()
-        if (channels.isEmpty()) return@withContext
-        Log.i(TAG, "Re-subscribing to ${channels.size} persisted channel(s) after restart")
-        // One line per channel, each said: until 2026-10-10 a stored hash that
-        // could not be used was skipped without a word under the count above.
-        RfedLink.holding(channels.map { it.rfedNodeIdentityHashHex }) { for (channel in channels) {
-            val channelHashBytes = FcmTokenRegistrar.hexToBytes(channel.id) ?: run {
-                Log.w(TAG, "Re-subscribe failed for '${channel.channelName}': its stored channel hash is not hex")
-                null
-            } ?: continue
-            val rfedNode = linkNode(channel.rfedNodeIdentityHashHex) ?: run {
-                Log.w(TAG, "Re-subscribe failed for '${channel.channelName}': its stored RFed node identity hash is not 32 hex characters")
-                null
-            } ?: continue
-            runCatching {
-                val stampCost = subscribeOnServer(channelHashBytes, rfedNode, identityHandle)
-                channelDao.updateStampCost(channel.id, stampCost)
-                Log.i(TAG, "Re-subscribed to '${channel.channelName}' (stampCost=$stampCost)")
-            }.onFailure { e ->
-                Log.w(TAG, "Re-subscribe failed for '${channel.channelName}': ${e.message}")
-            }
-        } }
+        val nodes = channels.map { RfedLink.normal(it.rfedNodeIdentityHashHex) }.toSet()
+        Log.i(TAG, "${channels.size} persisted channel(s) on ${nodes.size} node(s): each hello brings them in step")
         reconfigureChannelStreams()
     }
 
-    private suspend fun reconfigureChannelStreams() = withContext(Dispatchers.IO) {
-        val identityHandle = StackRuntime.identityHandle
-        if (identityHandle == 0L) return@withContext
-
-        val activeChannels = channelDao.activeChannels()
-        val openedChannelIds = channelStreamMutex.withLock {
-            openedChannelStreamIds.toSet()
-        }
-        val openedChannelsByNode = activeChannels
-            .filter { openedChannelIds.contains(it.id.lowercase()) }
-            .groupBy { it.rfedNodeIdentityHashHex.lowercase() }
-        val nodes = mutableSetOf<String>()
-        nodes.addAll(activeChannels.map { it.rfedNodeIdentityHashHex.lowercase() })
-        channelStreamMutex.withLock {
-            nodes.addAll(trackedChannelStreamNodes)
-        }
-
-        for (nodeIdentityHashHex in nodes) {
-            // Not opened just to be pushed to over a slow route (RfedLink.holdsNoLink).
-            if (RfedLink.holdsNoLink(nodeIdentityHashHex)) {
-                channelStreamMutex.withLock { trackedChannelStreamNodes.add(nodeIdentityHashHex) }
-                continue
-            }
-            val streamDest = RfedLink.ensure(app, nodeIdentityHashHex) ?: continue
-            channelStreamMutex.withLock { trackedChannelStreamNodes.add(nodeIdentityHashHex) }
-
-            val filters = openedChannelsByNode[nodeIdentityHashHex]
-                .orEmpty()
-                .mapNotNull { FcmTokenRegistrar.hexToBytes(it.id.lowercase()) }
-
-            val status = ConnectionStateManager.appLinkStatus(streamDest)
-            if (filters.isEmpty()) {
-                if (status == RetichatBridge.AppLinkStatus.ACTIVE) {
-                    sendChannelStreamConfig(nodeIdentityHashHex, streamDest, filters)
-                }
-                continue
-            }
-
-            // Not ACTIVE: RfedLink.ensure is opening it, and its ACTIVE edge
-            // sends this config (sendChannelStreamConfigForNode).
-            if (status == RetichatBridge.AppLinkStatus.ACTIVE) {
-                sendChannelStreamConfig(nodeIdentityHashHex, streamDest, filters)
-            }
-        }
-    }
-
     /**
-     * Bind [nodeIdentityHashHex]'s rfed.link for this device's channel pushes
-     * (`/delivery`), with the live filter set. [RfedLink] calls it on every
-     * ACTIVE edge: the binding dies with the link.
+     * Hold the link to the node of each subscribed channel: its hello makes it
+     * this device's link there, and the node pushes the posts on it (§3.2,
+     * §3.4); nothing is sent per channel. Not opened just to be pushed to over
+     * a slow route (RfedLink.holdsNoLink).
      */
-    internal suspend fun sendChannelStreamConfigForNode(nodeIdentityHashHex: String) {
-        val streamDest = RfedLink.destHash(nodeIdentityHashHex) ?: return
-        val activeChannels = channelDao.activeChannels()
-        val openedChannelIds = channelStreamMutex.withLock {
-            openedChannelStreamIds.toSet()
-        }
-        val filters = liveStreamFilterIds(activeChannels, nodeIdentityHashHex, openedChannelIds)
-            .mapNotNull { FcmTokenRegistrar.hexToBytes(it) }
-        sendChannelStreamConfig(nodeIdentityHashHex, streamDest, filters)
-    }
-
-    @Suppress("UNUSED_PARAMETER")
-    private suspend fun sendChannelStreamConfig(
-        nodeIdentityHashHex: String,
-        streamDest: ByteArray,
-        filters: List<ByteArray>,
-    ) {
-        val identityHandle = StackRuntime.identityHandle
-        if (identityHandle == 0L) return
-
-        val payload = buildChannelStreamPayload(identityHandle, filters, RfedLink.protocolVersion(nodeIdentityHashHex)) ?: run {
-            Log.w(TAG, "channel.stream config build failed for node=$nodeIdentityHashHex")
-            return
-        }
-
-        val response = RfedLink.request(app, nodeIdentityHashHex, "/channel/stream/open", payload)
-        if (!channelStreamResponseOk(response)) {
-            Log.w(
-                TAG,
-                "channel.stream config rejected for node=$nodeIdentityHashHex filters=${filters.size} resp=${response?.toHex() ?: "null"}",
-            )
+    private suspend fun reconfigureChannelStreams() = withContext(Dispatchers.IO) {
+        if (StackRuntime.identityHandle == 0L) return@withContext
+        val nodes = channelDao.activeChannels().map { RfedLink.normal(it.rfedNodeIdentityHashHex) }.toSet()
+        for (node in nodes) {
+            if (RfedLink.holdsNoLink(node)) continue
+            RfedLink.ensure(app, node)
         }
     }
 
@@ -947,32 +803,6 @@ class RfedChannelClient(
      */
     fun onRfedLinkActive() {
         scope.launch(Dispatchers.IO) { releaseQueuedPosts() }
-        if (resubscribeOwed.compareAndSet(true, false)) {
-            scope.launch(Dispatchers.IO) { resubscribeOwedOnLinkActive() }
-        }
-    }
-
-    /**
-     * The start's re-subscription that RFed was not reachable for over a slow route
-     * ([resubscribeOwed]), run on the rfed.link ACTIVE edge that took it: through the
-     * same distro-first gate as the start (DESIGN_PRINCIPLES §5), so the distro's
-     * queue is applied before any channel is subscribed again.
-     */
-    private suspend fun resubscribeOwedOnLinkActive() {
-        DistroFirst.thenResubscribe(
-            hasDistro = DistroManager.hasDistro,
-            pull = { RfedDistroClient.pullOutcome(appContext) },
-            stopped = { StackRuntime.identityHandle == 0L },
-            say = { line, warning -> if (warning) Log.w(DistroFirst.TAG, line) else Log.i(DistroFirst.TAG, line) },
-        ) {
-            if (didResubscribeOnActive) {
-                Log.i(TAG, ALREADY_RESUBSCRIBED)
-                return@thenResubscribe
-            }
-            didResubscribeOnActive = true
-            Log.i(TAG, "rfed.link came up — re-subscribing the persisted channels this start owed")
-            resubscribePersistedChannels()
-        }
     }
 
     /**
@@ -1136,6 +966,7 @@ class RfedChannelClient(
                 return false
             }
 
+            val costTried = RfedLink.postCost(liveChannel.rfedNodeIdentityHashHex)
             when (trySend(liveChannel, packed, content, optimisticId, postingHex, postName)) {
                 SendOutcome.SENT -> return releaseAfterSent()
                 // No answer is not a refusal (James, 2026-10-30): rfed may
@@ -1153,12 +984,17 @@ class RfedChannelClient(
                     )
                     return false
                 }
-                // Step 2, only after rfed answered with a refusal (a stamp
-                // cost that changed, say): refresh the stampCost and send the
-                // same packed post once more, stamped again.
+                // Step 2, only after the node refused it, and only at a cost
+                // other than the first's: its announce (§2) may have changed
+                // it. At the same cost it would only be refused again.
                 SendOutcome.REFUSED -> Unit
             }
-            Log.w(TAG, "SEND refused once — refreshing stampCost and sending the same post again")
+            if (RfedLink.postCost(liveChannel.rfedNodeIdentityHashHex) == costTried) {
+                Log.w(TAG, "SEND refused at the node's cost ${costTried ?: "none"}: not sent again")
+                channelDao.updateMessageSendState(optimisticId, ChannelMessageEntity.SEND_STATE_FAILED)
+                return false
+            }
+            Log.w(TAG, "SEND refused once; the node's cost has changed, sending the same post at it")
             runCatching { refreshStampCost(liveChannel) }
                 .onSuccess {
                     stampCostRefreshedThisSession.add(liveChannel.id)
@@ -1357,17 +1193,22 @@ class RfedChannelClient(
             return@withContext SendOutcome.NOT_SENT
         }
 
-        val finalPayload = run {
-            val cost = channel.stampCost ?: 0
-            if (cost <= 0) wirePayload
-            else {
-                val stamp = RetichatBridge.channelComputeStamp(wirePayload, cost) ?: run {
-                    Log.w(TAG, "STAMP compute failed cost=$cost: ${RetichatBridge.lastError()}")
-                    return@withContext SendOutcome.NOT_SENT
-                }
-                wirePayload + stamp
-            }
+        // §4.2: [channel, post, stamp], the channel the wire payload's first
+        // 16 bytes and the post the rest; the stamp over SHA-256(channel |
+        // post) at the cost that applies now (the node's announce, or a VIP's
+        // own from its hello).
+        if (wirePayload.size <= 16) return@withContext SendOutcome.NOT_SENT
+        val channelPart = wirePayload.copyOfRange(0, 16)
+        val postPart = wirePayload.copyOfRange(16, wirePayload.size)
+        val cost = RfedLink.postCost(rfedNode) ?: 0
+        val stamp = RfedProtocol.postStamp(channelPart, postPart, maxOf(0, cost)) ?: run {
+            Log.w(TAG, "STAMP compute failed cost=$cost: ${RetichatBridge.lastError()}")
+            return@withContext SendOutcome.NOT_SENT
         }
+        val finalPayload = RfedProtocol.request(mapOf(
+            "path" to "/channel/publish", "channel" to channelPart.toHex(), "post" to postPart.toHex(),
+            "stamp" to (if (stamp.isEmpty()) null else stamp.toHex()),
+        )) ?: return@withContext SendOutcome.NOT_SENT
 
         // RFed-spec Link.md "/channel/publish — the one behavior change": a
         // request, so rfed's answer, not a link proof, says the post is stored.
@@ -1379,8 +1220,11 @@ class RfedChannelClient(
         // The post's id as its echo will have it (canonicalMessageId).
         val canonicalId = canonicalMessageId(postingHex, tsMs)
         postsAwaitingAnswer[canonicalId] = optimisticId
-        val answer = RfedLink.request(app, rfedNode, "/channel/publish", msgpackBin(finalPayload))
-        val refusal = publishRefusal(answer)
+        val answer = RfedLink.request(app, rfedNode, "/channel/publish", finalPayload)
+        val (accepted, reason) = RfedProtocol.accepted("/channel/publish", answer)
+        // §4.2: the cost may have changed; the node's announce says.
+        if (reason == "stamp_invalid") RfedLink.askForAnnounce(rfedNode)
+        val refusal = if (accepted) null else (reason ?: "no answer")
         if (refusal != null) {
             // An echo that came first took the entry: it came from RFed, so
             // RFed has the post, whatever the answer says.
@@ -1403,7 +1247,7 @@ class RfedChannelClient(
                 Log.i(TAG, "SEND: rfed answered $refusal, but the post's echo came: sent")
             }
         }
-        Log.i(TAG, "SEND ok: channel='${channel.channelName}' id=${channel.id} rfedNode=${rfedNode.take(8)} payload=${finalPayload.size}B stamp=${(channel.stampCost ?: 0)} name=${postName.state}")
+        Log.i(TAG, "SEND ok: channel='${channel.channelName}' id=${channel.id} rfedNode=${rfedNode.take(8)} payload=${finalPayload.size}B stamp=$cost name=${postName.state}")
         recordPostName(channel.id, postingHex, postName)
 
         // The placeholder row becomes the post, SENT, in one transaction
@@ -1432,62 +1276,34 @@ class RfedChannelClient(
     // ── Subscribe (server) ─────────────────────────────────────────────
 
     /**
-     * POST `/rfed/subscribe` and parse the `[bool, stamp_cost?]` response.
-     * Returns the stamp cost (0/null = no stamp required).
+     * `/channel/subscribe` `[channel, wake]` on the node's rfed.link
+     * (RFed-spec-next RFed.md §4.1): the caller is the link's identity, and the
+     * wake flag is the channel's push setting. Returns the cost of a post the
+     * node announces (§2, §4.2; null = none asked): no answer carries it now.
      *
-     * Throws [IllegalStateException] on hard failure (no path, link error,
-     * malformed response).
+     * Throws [IllegalStateException] when the node did not take it.
      */
     private suspend fun subscribeOnServer(
         channelHashBytes: ByteArray,
         rfedNode: String,
-        identityHandle: Long,
+        @Suppress("UNUSED_PARAMETER") identityHandle: Long,
     ): Int? = withContext(Dispatchers.IO) {
-        val pubkey = RetichatBridge.identityPublicKey(identityHandle)
-            ?: throw IllegalStateException("identityPublicKey returned null")
-        val sig = RetichatBridge.identitySign(identityHandle, channelHashBytes)
-            ?: throw IllegalStateException("identitySign returned null")
-        val payload = msgpackSigned(channelHashBytes, pubkey, sig)
-
-        // On rfed.link; AppLinks owns path readiness and the 5 s budget.
+        val channelHex = channelHashBytes.toHex()
+        val wake = UserPreferences.isChannelPushEnabled(appContext, channelHex)
+        val payload = RfedProtocol.request(mapOf("path" to "/channel/subscribe", "channel" to channelHex, "wake" to wake))
+            ?: throw IllegalStateException("the subscribe request could not be made")
+        // On rfed.link; AppLinks owns path readiness and the 5 s budget, and
+        // hands out the link only once its hello is accepted (§3.1).
         // // NEVER REMOVE EVER — see DESIGN_PRINCIPLES.md §1
         val resp = RfedLink.request(app, rfedNode, "/channel/subscribe", payload)
-            ?: throw IllegalStateException("rfed.link /channel/subscribe failed or no answer")
-
-        parseSubscribeResponse(resp)
+        val (ok, reason) = RfedProtocol.accepted("/channel/subscribe", resp)
+        if (!ok) throw IllegalStateException("rfed.link /channel/subscribe: ${reason ?: "no answer"}")
+        RfedLink.postCost(rfedNode)
     }
 
-    /**
-     * Parse `/rfed/subscribe` response: `[bool, stamp_cost_or_nil]`
-     * (or legacy bare `true`).
-     */
-    private fun parseSubscribeResponse(data: ByteArray): Int? {
-        if (data.size == 1 && data[0] == 0xc3.toByte()) return null
-        if (data.size < 3 || data[0] != 0x92.toByte()) return null
-        val costByte = data[2].toInt() and 0xff
-        if (costByte == 0xc0) return null
-        if (costByte and 0x80 == 0) return costByte
-        if (costByte == 0xcc && data.size >= 4) return data[3].toInt() and 0xff
-        if (costByte == 0xcd && data.size >= 5) {
-            return ((data[3].toInt() and 0xff) shl 8) or (data[4].toInt() and 0xff)
-        }
-        if (costByte == 0xce && data.size >= 7) {
-            return ((data[3].toInt() and 0xff) shl 24) or
-                    ((data[4].toInt() and 0xff) shl 16) or
-                    ((data[5].toInt() and 0xff) shl 8) or
-                    (data[6].toInt() and 0xff)
-        }
-        return null
-    }
-
-    /** Re-issue `/rfed/subscribe` to learn the current stamp cost. */
+    /** The cost of a post at the channel's node, from its announce (§2). */
     private suspend fun refreshStampCost(channel: ChannelEntity): Int? = withContext(Dispatchers.IO) {
-        val identityHandle = StackRuntime.identityHandle
-        if (identityHandle == 0L) return@withContext channel.stampCost
-        val channelHashBytes = FcmTokenRegistrar.hexToBytes(channel.id) ?: return@withContext channel.stampCost
-        val rfedNode = linkNode(channel.rfedNodeIdentityHashHex)
-            ?: return@withContext channel.stampCost
-        val fresh = subscribeOnServer(channelHashBytes, rfedNode, identityHandle)
+        val fresh = RfedLink.postCost(channel.rfedNodeIdentityHashHex)
         channelDao.updateStampCost(channel.id, fresh)
         fresh
     }
@@ -1513,24 +1329,18 @@ class RfedChannelClient(
                 // On rfed.link, which identified as this device before ACTIVE
                 // (the pull authenticates by link identity, Link.md "Identify").
                 // // NEVER REMOVE EVER — see DESIGN_PRINCIPLES.md §1
-                val resp = RfedLink.request(app, rfedNode, "/channel/pull", msgpackBin(channelHashBytes)) ?: run {
-                    Log.w(TAG, "PULL: rfed.link /channel/pull failed or no answer")
+                // RFed-spec-next RFed.md §4.4: `/channel/pull` with the
+                // channel, answered [true, [post, ...], more].
+                val request = RfedProtocol.request(mapOf("path" to "/channel/pull", "channel" to channelHashBytes.toHex()))
+                    ?: return@withContext 0 to false
+                val resp = RfedLink.request(app, rfedNode, "/channel/pull", request)
+                val page = RfedProtocol.page("/channel/pull", resp) ?: run {
+                    Log.w(TAG, "PULL: ${RfedProtocol.accepted("/channel/pull", resp).second ?: "refused"}")
                     _canPullMore.value = _canPullMore.value + (channelKey to null)
                     return@withContext 0 to false
                 }
-                Log.i(TAG, "PULL response: ${resp.size} bytes")
-
-                RfedLink.pullRefusal(resp)?.let { refusal ->
-                    Log.w(TAG, "PULL: rfed refused the pull: $refusal")
-                    _canPullMore.value = _canPullMore.value + (channelKey to null)
-                    return@withContext 0 to false
-                }
-                val decoded = decodePullResponse(resp) ?: run {
-                    Log.w(TAG, "PULL: malformed response (${resp.size} bytes)")
-                    _canPullMore.value = _canPullMore.value + (channelKey to null)
-                    return@withContext 0 to false
-                }
-                val (pairs, morePending) = decoded
+                val (posts, morePending) = page
+                val pairs = posts.map { channelHashBytes to it }
                 Log.i(TAG, "PULL decoded: ${pairs.size} blob(s) morePending=$morePending")
                 // RFed drained this page as it served it: a post that throws
                 // is dropped, and the rest of the page is still handled (PullPage).
@@ -1813,106 +1623,6 @@ class RfedChannelClient(
         }
         return out.toByteArray()
     }
-
-    private fun buildChannelStreamPayload(
-        identityHandle: Long,
-        filters: List<ByteArray>,
-        nodeProtocolVersion: Int,
-    ): ByteArray? {
-        val pubkey = RetichatBridge.identityPublicKey(identityHandle) ?: return null
-        val value = msgpackArrayOfBins(filters)
-        val sig = RetichatBridge.identitySign(identityHandle, value) ?: return null
-        return channelStreamBind(msgpackSigned(value, pubkey, sig), nodeProtocolVersion)
-    }
-
-    private fun channelStreamResponseOk(response: ByteArray?): Boolean {
-        if (response == null || response.size < 2) return false
-        return (response[0].toInt() and 0xff) == 0x92 &&
-            (response[1].toInt() and 0xff) == 0xc3
-    }
-
-    /**
-     * Decode `/rfed/pull` response: msgpack 2-array
-     * `[ Array([ [bin(16), bin(*)], ... ]), Bool more_pending ]`.
-     */
-    private fun decodePullResponse(data: ByteArray): Pair<List<Pair<ByteArray, ByteArray>>, Boolean>? {
-        val h = IndexHolder(0)
-        val outer = readArrayCount(data, h) ?: return null
-        if (outer != 2) return null
-        val pairsCount = readArrayCount(data, h) ?: return null
-        val pairs = ArrayList<Pair<ByteArray, ByteArray>>(pairsCount)
-        for (j in 0 until pairsCount) {
-            val inner = readArrayCount(data, h) ?: return null
-            if (inner != 2) return null
-            val ch = readBin(data, h) ?: return null
-            val blob = readBin(data, h) ?: return null
-            pairs.add(ch to blob)
-        }
-        if (h.i >= data.size) return null
-        val tag = data[h.i].toInt() and 0xff
-        h.i++
-        val morePending = when (tag) {
-            0xc2 -> false
-            0xc3 -> true
-            else -> return null
-        }
-        return pairs to morePending
-    }
-
-    private fun readArrayCount(data: ByteArray, h: IndexHolder): Int? {
-        if (h.i >= data.size) return null
-        val tag = data[h.i].toInt() and 0xff
-        h.i++
-        return when {
-            tag and 0xf0 == 0x90 -> tag and 0x0f
-            tag == 0xdc -> {
-                if (h.i + 2 > data.size) return null
-                val n = ((data[h.i].toInt() and 0xff) shl 8) or (data[h.i + 1].toInt() and 0xff)
-                h.i += 2; n
-            }
-            tag == 0xdd -> {
-                if (h.i + 4 > data.size) return null
-                val n = ((data[h.i].toInt() and 0xff) shl 24) or
-                        ((data[h.i + 1].toInt() and 0xff) shl 16) or
-                        ((data[h.i + 2].toInt() and 0xff) shl 8) or
-                        (data[h.i + 3].toInt() and 0xff)
-                h.i += 4; n
-            }
-            else -> null
-        }
-    }
-
-    private fun readBin(data: ByteArray, h: IndexHolder): ByteArray? {
-        if (h.i >= data.size) return null
-        val tag = data[h.i].toInt() and 0xff
-        h.i++
-        val len = when (tag) {
-            0xc4 -> {
-                if (h.i + 1 > data.size) return null
-                val n = data[h.i].toInt() and 0xff; h.i += 1; n
-            }
-            0xc5 -> {
-                if (h.i + 2 > data.size) return null
-                val n = ((data[h.i].toInt() and 0xff) shl 8) or (data[h.i + 1].toInt() and 0xff)
-                h.i += 2; n
-            }
-            0xc6 -> {
-                if (h.i + 4 > data.size) return null
-                val n = ((data[h.i].toInt() and 0xff) shl 24) or
-                        ((data[h.i + 1].toInt() and 0xff) shl 16) or
-                        ((data[h.i + 2].toInt() and 0xff) shl 8) or
-                        (data[h.i + 3].toInt() and 0xff)
-                h.i += 4; n
-            }
-            else -> return null
-        }
-        if (h.i + len > data.size) return null
-        val out = data.copyOfRange(h.i, h.i + len)
-        h.i += len
-        return out
-    }
-
-    private data class IndexHolder(var i: Int)
 
     // ── Misc helpers ───────────────────────────────────────────────────
 

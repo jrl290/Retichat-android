@@ -834,12 +834,10 @@ object ConnectionStateManager {
         val rfedCloneSources = mutableListOf<Pair<String, ByteArray>>()
         val rfedServiceTargets = mutableListOf<Pair<String, ByteArray>>()
 
-        FcmBridgeHashes.registrationHex(appContext)
-            ?.fromHexOrNull()
-            ?.let { appendDestination("fcm.register", it) }
-        FcmBridgeHashes.relayHex(appContext)
-            ?.fromHexOrNull()
-            ?.let { appendDestination("fcm.relay", it) }
+        // The push bridge's `rfed.push` (RFed-spec-next RFed.md §6.4): the
+        // token goes there, and its key names the old removal address (§11.4).
+        // FcmTokenRegistrar waits on its readiness.
+        FcmBridgeHashes.pushBridge(appContext)?.let { appendDestination("rfed.push", it) }
 
         if (rfedIdentityHex.length == 32) {
             RfedChannelClient.rfedDestHash(rfedIdentityHex, "rfed", listOf("node"))

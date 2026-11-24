@@ -23,8 +23,9 @@ import kotlinx.coroutines.withTimeoutOrNull
  *      is the first announce at start (the app's own, or the publish
  *      daemon's first refresh sweep), which starts the 30-min period per
  *      interface; later up-edges inside that period stay quiet.
- *   2. Pull the distro queue, then run a propagation poll for LXMF.
- *   3. Pull the per-channel deferred queue once.
+ *   2. Open the push's wake with the alias, and act only on one that names
+ *      this device's node; then the home node's hello says what waits, and
+ *      RfedHello pulls it: the Distro queue, LXMF, the channels.
  *   4. [StackRuntime.release] — exactly once, on every path. The stack
  *      stays up (D7): a wake finishing never stops it.
  *
@@ -45,6 +46,9 @@ class WakeWorker(
         /** One wake runs at a time; see [enqueue]. */
         internal const val UNIQUE_WORK_NAME = "retichat.wake"
 
+        /** The push's wake, base64 (RFed-spec-next RFed.md §6.4: the bridge's `wake`). */
+        internal const val KEY_WAKE = "wake"
+
         /**
          * Enqueue an expedited one-shot wake. Safe to call from FCM or UI.
          * Unique with KEEP: a push while a wake is pending or running adds
@@ -57,9 +61,10 @@ class WakeWorker(
          * standby bucket can defer it), later pushes get no expedited run
          * of their own.
          */
-        fun enqueue(context: Context) {
+        fun enqueue(context: Context, wake: String? = null) {
             val req = OneTimeWorkRequestBuilder<WakeWorker>()
                 .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+                .apply { if (wake != null) setInputData(androidx.work.Data.Builder().putString(KEY_WAKE, wake).build()) }
                 .build()
             WorkManager.getInstance(context)
                 .enqueueUniqueWork(UNIQUE_WORK_NAME, ExistingWorkPolicy.KEEP, req)
@@ -97,36 +102,32 @@ class WakeWorker(
                     return@wake
                 }
 
-                // rfed.delivery re-announce is handled by Transport's publish daemon.
-                // A cold start produces no up-edge announce; the announce at stack
-                // start is what reaches the network, and up-edges are held to the
-                // 30-min period per interface — no manual one-shot here.
-
-                // The distro queue first (DISTRO-SYNC-PROOF-DESIGN.md §7, Android
-                // "Pulling"): a sibling's leave that came as distro sync, with no wake
-                // of its own (RFed SPEC §17.13), is applied before a post in the left
-                // channel is stored or notified by the per-channel pulls below. RFed's
-                // bound (64 un-pulled entries per device) keeps it to a few rounds.
-                if (DistroManager.hasDistro) {
-                    runCatching { RfedDistroClient.pull(applicationContext) }
-                        .onFailure { Log.w(TAG, "distro pull failed", it) }
+                // RFed-spec-next RFed.md §6.3, §6.4: the push carries the wake,
+                // encrypted to this device's alias; opened, it names the node,
+                // the message and, for a channel's post, the channel. A device
+                // acts on no wake that names no node of its own.
+                val home = UserPreferences.getEffectiveRfedNodeIdentityHash(applicationContext)
+                inputData.getString(KEY_WAKE)?.let { wake64 ->
+                    val encrypted = runCatching { android.util.Base64.decode(wake64, android.util.Base64.DEFAULT) }.getOrNull()
+                    val alias = RfedNotifyRegistrar.aliasHandle
+                    val homes = listOfNotNull(RfedLink.destHash(home))
+                    val opened = if (encrypted != null && alias != 0L) RfedProtocol.openWake(alias, encrypted, homes) else null
+                    val wake = opened?.toString()?.let { MeshWake.parse(it) }
+                    when {
+                        wake == null -> Log.i(TAG, "wake $id: the push's wake did not open with the alias; collecting all the same")
+                        !wake.namesHome -> {
+                            Log.i(TAG, "wake $id: the wake names a node this device does not use: not acted on")
+                            return@wake
+                        }
+                        else -> Log.i(TAG, "wake $id: from ${wake.node.joinToString("") { "%02x".format(it) }.take(8)}" +
+                            (wake.channel?.let { " for channel ${it.joinToString("") { b -> "%02x".format(b) }.take(8)}" } ?: ""))
+                    }
                 }
 
-                // LXMF propagation sync, before the channels (James, 2026-11-05:
-                // "distro and propagation should be first").
-                // Force a fresh propagation app-link ACTIVE edge here so a
-                // wake-triggered pull does not reuse a stale held link from
-                // before the transport reconnect completed.
-                PropagationSync.runOnce(applicationContext, requireFreshTransport = true)
-
-                // Per-channel pull (drain one page each).
-                val channels = app.database.channelDao().activeChannels()
-                for (channel in channels) {
-                    runCatching {
-                        val (n, more) = app.rfedChannelClient.pullDeferred(channel)
-                        Log.d(TAG, "PULL ${channel.channelName}: drained=$n more=$more")
-                    }.onFailure { Log.w(TAG, "pullDeferred failed for ${channel.channelName}", it) }
-                }
+                // The hello on the home node's link says what waits, and RfedHello
+                // pulls it in James's order (2026-11-05: "distro and propagation
+                // should be first"): the Distro queue, LXMF, then the channels.
+                RfedHello.collect(app, home)
             }
             if (!inBudget) Log.w(TAG, "WakeWorker exceeded ${BUDGET_MS}ms budget")
         } finally {

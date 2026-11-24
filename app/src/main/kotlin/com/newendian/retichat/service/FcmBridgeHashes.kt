@@ -15,6 +15,8 @@ object FcmBridgeHashes {
     private object Key {
         const val REGISTRATION_HEX = "FCMRegistrationDestinationHash"
         const val RELAY_HEX = "FCMRelayDestinationHash"
+        /** The push bridge's `rfed.push` (RFed-spec-next RFed.md §6.4): the token goes there, and a relay goes through it. */
+        const val PUSH_BRIDGE_HEX = "PushBridgeAddress"
     }
 
     @Volatile
@@ -25,6 +27,10 @@ object FcmBridgeHashes {
 
     fun relayHex(context: Context): String? =
         validatedHex(config(context)[Key.RELAY_HEX])
+
+    /** The push bridge's `rfed.push` address, null when none is configured. */
+    fun pushBridge(context: Context): ByteArray? =
+        validatedHex(config(context)[Key.PUSH_BRIDGE_HEX])?.let { FcmTokenRegistrar.hexToBytes(it) }
 
     private fun config(context: Context): Map<String, String> {
         cachedConfig?.let { return it }
@@ -50,6 +56,7 @@ object FcmBridgeHashes {
                 mapOf(
                     Key.REGISTRATION_HEX to json.optString(Key.REGISTRATION_HEX, ""),
                     Key.RELAY_HEX to json.optString(Key.RELAY_HEX, ""),
+                    Key.PUSH_BRIDGE_HEX to json.optString(Key.PUSH_BRIDGE_HEX, ""),
                 )
             }
         } catch (e: Exception) {

@@ -496,6 +496,20 @@ object DistroOutboxRuntime {
             val node = node() ?: throw IllegalStateException("no propagation node is configured")
             val key = DistroCodec.hexToBytes(entry.distroKey) ?: throw IllegalStateException("the distro's key is not hex")
             val how = SyncProofGate.buildFor(entry, node.toHex(), PropagationSync.rfedDerivedPropagationHash(context))
+            // On the RFed node's link a sealed entry is a Distro Sync message
+            // (RFed-spec-next RFed.md §5.5): the mark, the message as LXMF would
+            // upload it (its Distro Address, then its encrypted part: the
+            // sealed bytes), and LXMF's stamp over both, at what the node's
+            // lxmf.propagation announce asks less its flexibility (§8). The
+            // node hands it to the Distro's other devices and wakes none of them.
+            val sealed = entry.sealed
+            val rfed = rfedCarrier()
+            if (rfed != null && how is SyncProofGate.Build.Sealed && sealed != null) {
+                val asks = RfedProtocol.node(rfed)?.lxmfAsks
+                    ?: throw IllegalStateException("LXMF's terms at the RFed node are not heard yet")
+                return@withContext RfedProtocol.distroSync(sealed, maxOf(0, asks))
+                    ?: throw IllegalStateException("the Distro Sync message was not made: ${RetichatBridge.lastError()}")
+            }
             val built = if (entry.kind == OwedKind.DIRECT) {
                 // A message received direct (§17.15) goes as it came: the sender's sealed message and
                 // stamp, which a new one replaces only when the node's cost has risen above it.
@@ -551,11 +565,12 @@ object DistroOutboxRuntime {
         }
 
         /**
-         * [upload] as a `/propagation/upload` request on [rfed]'s rfed.link, which
-         * must be ACTIVE (RFed-spec/Link.md). The node answers once it has
-         * validated and stored it: `true` is the proof; a refusal or no answer is
-         * a loss, and the link is kept. Over the link MDU the request goes as a
-         * Resource, as RNS carries any request.
+         * [upload] as a request on [rfed]'s rfed.link, which must be ACTIVE
+         * (RFed-spec-next RFed.md §3.3): a Distro Sync message as `/distro/sync`
+         * (§5.5), anything else as LXMF's upload, `/propagation/upload` (§8).
+         * The node answers once it has checked and stored it: `[true]` is the
+         * proof; a refusal or no answer is a loss, and the link is kept. Over the
+         * link MDU the request goes as a Resource, as RNS carries any request.
          */
         private fun uploadOnRfedLink(rfed: String, upload: ByteArray, sink: UploadSink): UploadLeft? {
             val dest = RfedLink.destHash(rfed) ?: return null
@@ -565,16 +580,32 @@ object DistroOutboxRuntime {
                 return null
             }
             val app = context.applicationContext as RetichatApp
+            val sync = isDistroSync(upload)
+            val path = if (sync) "/distro/sync" else "/propagation/upload"
+            val payload = if (sync) upload else app.rfedChannelClient.msgpackBin(upload)
             scope.launch {
-                val answer = RfedLink.request(app, rfed, "/propagation/upload", app.rfedChannelClient.msgpackBin(upload))
-                if (answer != null && answer.size == 1 && answer[0] == 0xc3.toByte()) {
+                val answer = RfedLink.request(app, rfed, path, payload)
+                val (ok, reason) = RfedProtocol.accepted(path, answer)
+                if (ok) {
                     sink.proved()
                 } else {
-                    Log.w(TAG, "upload on rfed.link not proved: ${answer?.toHex() ?: "no answer"}")
+                    Log.w(TAG, "$path on rfed.link not proved: ${reason ?: "no answer"}")
                     sink.lost()
                 }
             }
-            return UploadLeft(link.id, upload.size > RFED_LINK_MDU)
+            return UploadLeft(link.id, payload.size > RFED_LINK_MDU)
+        }
+
+        /** Whether [data], the data of a request, is a Distro Sync message: a bin that starts with `rfed.distro.sync` (§5.5). */
+        private fun isDistroSync(data: ByteArray): Boolean {
+            val header = when (data.firstOrNull()?.toInt()?.and(0xff)) {
+                0xc4 -> 2
+                0xc5 -> 3
+                0xc6 -> 5
+                else -> return false
+            }
+            if (data.size < header + 16) return false
+            return data.copyOfRange(header, header + 16).contentEquals("rfed.distro.sync".toByteArray())
         }
     }
 

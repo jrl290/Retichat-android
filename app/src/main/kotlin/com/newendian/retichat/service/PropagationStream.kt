@@ -6,18 +6,11 @@ import com.newendian.retichat.bridge.RetichatBridge
 
 /**
  * The live route RFed pushes LXMF messages on, for this device's own address
- * and for its distro (RFed SPEC §7 "Live delivery and its proof", §17.3).
- * Since 2026-10-18 it is the `/propagation/stream/open` binding on
- * [RfedLink]: each push is a `/lxmf/delivery` request on that link, and this
- * device's answer is its proof (RFed-spec Link.md). Before, it was its own
- * held link to `rfed.propagation.stream`.
- *
- * Until 2026-09-26 Android never opened it. RFed had no proven route to a
- * running app, so propagated messages reached it only through an FCM push
- * and a sync, and distro messages only through an rfed.delivery packet
- * nothing confirmed (lost when the app had died).
- *
- * Port of Retichat-ios ChatRepository.configurePropagationStream.
+ * and for its Distro (RFed-spec-next `RFed.md` §3.4): `/lxmf/delivery`
+ * requests on the home node's held rfed.link, which its hello made this
+ * device's link at the node, and this device's answer is its proof. Nothing
+ * is opened per stream any more: the hello does it ([RfedLink]). Until
+ * 2026-11-24 it was the `/propagation/stream/open` binding on each fresh link.
  */
 object PropagationStream {
 
@@ -48,17 +41,7 @@ object PropagationStream {
         session = current
         // Not opened just to be pushed to over a slow route (RfedLink.holdsNoLink).
         if (RfedLink.holdsNoLink(nodeHex)) return
-        val dest = RfedLink.ensure(app, nodeHex) ?: return
-        if (ConnectionStateManager.appLinkStatus(dest) == RetichatBridge.AppLinkStatus.ACTIVE) {
-            sendOpen(app, current)
-        }
-    }
-
-    /** [nodeHex]'s rfed.link is ACTIVE again: bind it, if it is this session's node. */
-    suspend fun onLinkActive(app: RetichatApp, nodeHex: String) {
-        val current = session ?: return
-        if (current.nodeHex != nodeHex.lowercase()) return
-        sendOpen(app, current)
+        RfedLink.ensure(app, nodeHex)
     }
 
     /** A `/lxmf/delivery` push on rfed.link. True when this device now holds it. */
@@ -70,29 +53,6 @@ object PropagationStream {
     /** The stack is stopping: pushes for this session are no longer taken. */
     fun stop() {
         session = null
-    }
-
-    private suspend fun sendOpen(app: RetichatApp, current: Session) {
-        if (session !== current) return
-        val pubkey = RetichatBridge.identityPublicKey(current.identityHandle) ?: return
-        val sig = RetichatBridge.identitySign(current.identityHandle, current.selfDestHash) ?: return
-        val payload = app.rfedChannelClient.msgpackSigned(current.selfDestHash, pubkey, sig)
-        val response = RfedLink.request(app, current.nodeHex, "/propagation/stream/open", payload)
-        if (openAccepted(response)) {
-            Log.i(TAG, "propagation.stream open for ${current.selfDestHash.toHex().take(8)}")
-            // What rfed pushed down this device's previous link while it was
-            // dead went unproven and waits in its queue for /rfed/pull, and
-            // without a wake nothing fetches it. Pull once per fresh link, as
-            // the web does after its binding (Retichat-js
-            // _bindRfedLinkForDistroPush, then /distro/pull): an event, not a
-            // timer. Found on staging 2026-10-06: a sibling's channel leave,
-            // pushed in the seconds before the re-open, never arrived.
-            if (DistroManager.deliveryHashHex != null) {
-                Log.i(TAG, "pulled ${RfedDistroClient.pull(app)} blob(s) after the open")
-            }
-        } else {
-            Log.w(TAG, "propagation.stream open rejected resp=${response?.toHex() ?: "null"}")
-        }
     }
 
     /**

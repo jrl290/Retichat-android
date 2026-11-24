@@ -10,8 +10,11 @@ class SimulateFcmWakeReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != ACTION) return
-        Log.i(TAG, "Debug FCM wake broadcast received")
-        WakeWorker.enqueue(context.applicationContext)
+        // `--es wake <base64>`: the push's `data.wake` as a bridge wrote it
+        // (RFed-spec-next RFed.md §6.4), for the worker to open with the alias.
+        val wake = intent.getStringExtra("wake")
+        Log.i(TAG, "Debug FCM wake broadcast received${if (wake != null) " with a wake" else ""}")
+        WakeWorker.enqueue(context.applicationContext, wake)
     }
 
     companion object {

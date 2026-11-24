@@ -14,8 +14,17 @@ import com.newendian.retichat.names.DisplayNames
  * identical across platforms.
  */
 object UserPreferences {
-    /** The RFed node the app uses unless Settings names another (shown there explicitly). */
-    const val DEFAULT_RFED_NODE_IDENTITY_HASH = "7e5ff856dc2aa0fbc9fc8831b62d2834"
+    /**
+     * The RFed node the app uses unless Settings names another (shown there
+     * explicitly), the one place the app takes it from. A node of
+     * RFed-spec-next's version 3 (James, 2026-11-24: "Yes, default to a new
+     * node beside today's"): until that node runs beside today's on the NAS,
+     * the private test network's node stands in. The iOS app has the same.
+     */
+    const val DEFAULT_RFED_NODE_IDENTITY_HASH = "555b67301ca172f552768afb8c854654"
+
+    /** Today's default node, of the old version: the node a device that moves from today's app tells once to forget it. */
+    const val TODAYS_DEFAULT_RFED_NODE_IDENTITY_HASH = "7e5ff856dc2aa0fbc9fc8831b62d2834"
 
     const val PREF_NAME = "user_prefs"
 
@@ -206,6 +215,38 @@ object UserPreferences {
         prefs(context).edit()
             .putString(PREF_KEY_RFED_NODE_IDENTITY_HASH, normalizedHex(hex))
             .apply()
+    }
+
+    // ── RFed's standard, version 3: the move from today's protocol ─────
+
+    /** The push token's old-form removal was proved by the bridge (RFed §11.4): the new form may go. */
+    fun isRfedOldTokenRemoved(context: Context): Boolean = prefs(context).getBoolean("rfed_old_token_removed", false)
+    fun setRfedOldTokenRemoved(context: Context, removed: Boolean) {
+        prefs(context).edit().putBoolean("rfed_old_token_removed", removed).apply()
+    }
+
+    /** How many starts have sent the push token's old-form removal (RFed §11.4, item 23): at most two. */
+    fun getRfedOldTokenRemovalSends(context: Context): Int = prefs(context).getInt("rfed_old_token_removal_sends", 0)
+    fun setRfedOldTokenRemovalSends(context: Context, sends: Int) {
+        prefs(context).edit().putInt("rfed_old_token_removal_sends", sends).apply()
+    }
+
+    /** The old-version node was told once to forget this device (RFed §11.4). */
+    fun isRfedOldNodeTold(context: Context): Boolean = prefs(context).getBoolean("rfed_old_node_told", false)
+    fun setRfedOldNodeTold(context: Context, told: Boolean) {
+        prefs(context).edit().putBoolean("rfed_old_node_told", told).apply()
+    }
+
+    /** When the wake address was last announced through the radios (§6.5: once a day at most), ms since 1970. */
+    fun getWakeAnnouncedAt(context: Context): Long = prefs(context).getLong("rfed_wake_announced_at", 0L)
+    fun setWakeAnnouncedAt(context: Context, at: Long) {
+        prefs(context).edit().putLong("rfed_wake_announced_at", at).apply()
+    }
+
+    /** When this device last handed [node] a Distro announce (§5.2), ms since 1970. */
+    fun getDistroAnnouncedAt(context: Context, node: String): Long = prefs(context).getLong("rfed_distro_announced_$node", 0L)
+    fun setDistroAnnouncedAt(context: Context, node: String, at: Long) {
+        prefs(context).edit().putLong("rfed_distro_announced_$node", at).apply()
     }
 
     fun getRfedNotifyHash(context: Context): String =

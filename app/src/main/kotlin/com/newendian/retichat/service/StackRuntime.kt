@@ -8,7 +8,6 @@ import com.newendian.retichat.bridge.MeshWakeCallback
 import com.newendian.retichat.bridge.MessageCallback
 import com.newendian.retichat.bridge.MessageStateCallback
 import com.newendian.retichat.bridge.RetichatBridge
-import com.newendian.retichat.bridge.RfedBlobCallback
 import com.newendian.retichat.data.model.toHex
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -63,14 +62,6 @@ object StackRuntime {
         private set
 
     @Volatile var isReady: Boolean = false
-        private set
-
-    /**
-     * This device's own RFed Notify relay while it is hosted (MeshWake.kt),
-     * its 32 hex digits; null when it is not. Read by RfedNotifyRegistrar to
-     * register it for a channel beside the FCM bridge's relay.
-     */
-    @Volatile var meshRelayHex: String? = null
         private set
 
     /**
@@ -174,16 +165,11 @@ object StackRuntime {
         }
     }
 
-    /** Wait up to [timeoutMs] for the stack to be fully ready. */
+    /** Wait up to [timeoutMs] for the stack to be fully ready: on the start's own signal, not a poll. */
     suspend fun awaitReady(timeoutMs: Long = 30_000L): Boolean {
         if (isReady) return true
         val d = readyDeferred ?: return false
-        val deadline = System.currentTimeMillis() + timeoutMs
-        while (System.currentTimeMillis() < deadline) {
-            if (d.isCompleted) return d.getCompleted()
-            delay(100)
-        }
-        return false
+        return kotlinx.coroutines.withTimeoutOrNull(timeoutMs) { d.await() } ?: false
     }
 
     // ---- Internal bootstrap (idempotent) ----
@@ -211,6 +197,8 @@ object StackRuntime {
             if (ok) {
                 app.repository.onStackReady()
                 app.rfedChannelClient.onStackReady()
+                // The hellos answered while the start ran are brought in step now (RfedHello).
+                RfedHello.onStackReady(app)
             }
             return ok
         }
@@ -361,21 +349,9 @@ object StackRuntime {
             }
         }
 
-        // Start the RFed delivery callback so channel/group blobs are dispatched
-        // (the distro identity was loaded before repo.configure() above).
-        RetichatBridge.rfedDeliveryStart(identityHandle, object : RfedBlobCallback {
-            override fun onBlob(blob: ByteArray) {
-                Log.i(TAG, "rfed.delivery blob received: ${blob.size} bytes")
-                app.applicationScope.launch(Dispatchers.IO) {
-                    runCatching { app.rfedChannelClient.dispatchInboundBlob(blob) }
-                        .onFailure { Log.e(TAG, "dispatchInboundBlob failed", it) }
-                }
-            }
-        })
-
-        // rfed.delivery is now auto-announced by Transport's publish daemon
-        // (registered inside rfedDeliveryStart above via Transport::publish_destination).
-        // No manual announce call needed here.
+        // The device holds no rfed.delivery inbox of its own any more
+        // (RFed-spec-next RFed.md, Appendix A: everything is fetched over
+        // the link).
 
         // Hand the router to ConnectionStateManager so it can register the
         // APP_LINK status callback, the network-change trigger, and pre-open
@@ -384,6 +360,9 @@ object StackRuntime {
         // channel re-subscribe below) — otherwise routerHandle==0 and the
         // first wave of sends fail with "APP_LINK not ACTIVE".
         ConnectionStateManager.register(app, routerHandle)
+        // The alias, before the hellos are brought in step: the relays they
+        // are compared with are under it (§6.1).
+        RfedNotifyRegistrar.loadAlias(app)
 
         // What this device owes its distro (RFed SPEC §17.12, §17.11): load what a previous run
         // left owed and listen for the propagation link, whose coming-up uploads it. The link is
@@ -395,46 +374,22 @@ object StackRuntime {
         runCatching { DistroOffline.start(app) }
             .onFailure { Log.e(TAG, "DistroOffline.start failed", it) }
 
-        // The live route RFed pushes this device's messages on, proved per
-        // push; without it RFed can reach a running app only by FCM push.
+        // The home node's link: its hello makes it this device's link there,
+        // and LXMF messages are pushed on it (§3.2, §3.4); without it RFed
+        // can reach a running app only by FCM push.
         runCatching { PropagationStream.start(app, routerHandle, identityHandle, selfDestHash) }
             .onFailure { Log.e(TAG, "PropagationStream.start failed", it) }
 
-        // With a distro, its queue first (DistroFirst, DESIGN_PRINCIPLES §5): the
-        // siblings' joins and leaves RFed holds for this device are pulled and
-        // applied before any persisted channel is subscribed again or has its
-        // push registered again. Until 2026-10-10 the re-subscription raced the
-        // wake's pull, and RFed saw /rfed/subscribe and, 0.3 s later, the
-        // applied leave's /rfed/unsubscribe: a post fanned out between them
-        // reached a device whose distro had left the channel. The pull's outcome,
-        // whatever it is, is the event the re-subscription waits for: never a
-        // timer, and each round of the pull is bounded by its own 5 s budget.
-        // A stop under it (restart) ends this start instead: the restarted
-        // stack's start pulls and re-subscribes on its own, and this one must
-        // not race it on the new stack (stopped, read under initLock here).
+        // The links to the nodes of the persisted channels: each one's hello
+        // brings the node and this device in step, the Distro's queue first
+        // (RfedHello; DESIGN_PRINCIPLES §5). Nothing is sent per channel.
+        // A stop under it (restart) ends this start instead.
         val stopsAtStart = stops
         val stopped = { stops != stopsAtStart }
         app.applicationScope.launch(Dispatchers.IO) {
-            DistroFirst.thenResubscribe(
-                hasDistro = DistroManager.hasDistro,
-                pull = { RfedDistroClient.pullOutcome(app) },
-                stopped = stopped,
-                say = { line, warning -> if (warning) Log.w(DistroFirst.TAG, line) else Log.i(DistroFirst.TAG, line) },
-            ) {
-                // Re-register per-channel rfed.notify subscriptions so push wakeups resume
-                // after process restart (mirrors iOS resubscribePersistedChannels).
-                runCatching { app.rfedChannelClient.reregisterChannelPushOnStart() }
-                    .onFailure { Log.e(TAG, "reregisterChannelPushOnStart failed", it) }
-                // Defer /rfed/subscribe for every persisted channel until the
-                // rfed.channel APP_LINK reaches ACTIVE — see RfedChannelClient
-                // KDoc and DESIGN_PRINCIPLES.md §1.  Calling resubscribe eagerly
-                // races the link establishment and trips the 5 s assertion on
-                // cold start; the right shape is to defer the send until the
-                // link is observed up.  No timeout, no retry, no fail-state.
-                // // NEVER REMOVE EVER — see DESIGN_PRINCIPLES.md §1
-                runCatching { app.rfedChannelClient.scheduleResubscribeOnRfedChannelActive(superseded = stopped) }
-                    .onFailure { Log.e(TAG, "scheduleResubscribeOnRfedChannelActive failed", it) }
-            }
+            // // NEVER REMOVE EVER — see DESIGN_PRINCIPLES.md §1
+            runCatching { app.rfedChannelClient.scheduleResubscribeOnRfedChannelActive(superseded = stopped) }
+                .onFailure { Log.e(TAG, "scheduleResubscribeOnRfedChannelActive failed", it) }
         }
 
         val hashHex = selfDestHash.joinToString("") { "%02x".format(it) }
@@ -454,31 +409,25 @@ object StackRuntime {
             Log.e(TAG, "onlineInterfaceCountRegister failed: ${RetichatBridge.lastError()}")
         }
 
-        // Register the FCM bridge token before rfed.notify so the relay path
-        // is live before we ask rfed to target it. Event-driven AppLinks only,
-        // no app-level retries.
+        // The old-version node this device used, told once to forget it
+        // (RFed-spec-next RFed.md §11.4), before the switch to the default can
+        // clear the node chosen in Settings.
+        if (identityHandle != 0L) RfedNotifyRegistrar.tellOldNodeOnce(app, identityHandle)
+        // The push token at the bridge, in the new form once its old-form
+        // removal is proved (§6.4, §11.4). The relays at the node, and the
+        // Distro's registration, follow the home node's hello (RfedHello).
         try {
             FcmTokenRegistrar.registerIfNeeded(app, selfDestHash)
         } catch (t: Throwable) {
             Log.e(TAG, "FcmTokenRegistrar.registerIfNeeded failed", t)
         }
-
-        // Register the rfed.notify wakeup relay (no-op if not configured).
-        // Driven by the rfed.notify APP_LINK status callback — single shot,
-        // no app-level retries (DESIGN_PRINCIPLES.md §2).
         if (identityHandle != 0L) {
-            RfedNotifyRegistrar.registerIfNeeded(app, identityHandle)
-            // This device's own relay beside it, with a Bluetooth radio
-            // configured: hosted after the delivery destination is published
-            // and before Bluetooth starts, so the RTNode's up-edge announces
-            // it too (MeshWake).
+            // This device's own wake address, with a Bluetooth radio configured:
+            // hosted after the delivery destination is published and before
+            // Bluetooth starts, so the RTNode's up-edge announces it too (MeshWake).
             runCatching { setUpMeshWake(app, withChannels = false) }
                 .onFailure { Log.e(MeshWake.TAG, "setUpMeshWake failed", it) }
         }
-        // Distro (RFed SPEC §17): register this device for the shared identity
-        // and have RFed announce it. No-op when no distro is loaded.
-        runCatching { RfedDistroClient.registerIfNeeded(app) }
-            .onFailure { Log.e(TAG, "RfedDistroClient.registerIfNeeded failed", it) }
 
         // Bluetooth to any RTNode in range, after the delivery destination is
         // published and ConnectionStateManager registered: an RTNode's
@@ -515,14 +464,13 @@ object StackRuntime {
         // leave Transport before the stack shuts down (no-op if never started).
         runCatching { RTNodeBluetooth.stop() }
             .onFailure { Log.e(TAG, "RTNodeBluetooth.stop failed", it) }
-        // The device's own relay leaves Transport too; the next start hosts it
-        // again (MeshWake).
-        runCatching { RetichatBridge.notifyRelayStop() }
-        meshRelayHex = null
+        // The device's own wake address goes with the stack; the next start
+        // loads the alias and hosts it again (MeshWake).
+        RfedNotifyRegistrar.onStackStopped()
+        FcmTokenRegistrar.onStackStopped()
 
         app.repository.configure(ByteArray(0), 0L, 0L)
 
-        runCatching { RetichatBridge.rfedDeliveryStop() }
         PropagationStream.stop()
         RfedLink.reset()
 
@@ -625,68 +573,37 @@ object StackRuntime {
     private const val RNODE_INTERFACE_TYPE = "RNodeInterface"
 
     /**
-     * With a Bluetooth radio configured, host this device's own RFed Notify
-     * relay and owe its registration to the RFed node, beside the FCM
-     * bridge's relay (MeshWake). With none, stop hosting it and unregister
-     * the relay registered before, if any, with its channel registrations.
-     * Port of `setUpMeshWake` in Retichat-ios/Retichat/Services/ChatRepository.swift.
-     *
-     * [withChannels]: also register the relay for every channel whose push
-     * toggle is on. Not at bootstrap: there the channels' push is registered
-     * again only after the distro's queue is applied (DistroFirst), and
-     * RfedNotifyRegistrar.registerForChannel then registers the hosted relay
-     * too. Called under initLock, with the stack's identity loaded.
+     * RFed-spec-next RFed.md §6.5: with a mesh radio set up, this device hosts
+     * its wake address under its alias and registers a relay with no bridge
+     * ([RfedNotifyRegistrar.hostWake]); with none it hosts none, and the home
+     * node's hello removes the relay it still lists. Port of `setUpMeshWake`
+     * in Retichat-ios ChatRepository.swift. Called under initLock, with the
+     * stack's identity and the alias loaded.
      */
+    @Suppress("UNUSED_PARAMETER")
     private suspend fun setUpMeshWake(app: RetichatApp, withChannels: Boolean) {
         val wanted = MeshWake.wanted(
             savedRNode = app.database.interfaceConfigDao().enabledInterfaces().any { it.type == RNODE_INTERFACE_TYPE },
             rtnodeSwitchOn = UserPreferences.isRtnodeBluetoothEnabled(app),
         )
-        if (!wanted) {
-            if (meshRelayHex != null) {
-                runCatching { RetichatBridge.notifyRelayStop() }
-                meshRelayHex = null
-            }
-            val relayHex = UserPreferences.getMeshWakeRelayHex(app) ?: return
-            Log.i(MeshWake.TAG, "No Bluetooth radio: unregistering own relay ${relayHex.take(8)}")
-            RfedNotifyRegistrar.unregisterMeshRelay(app, identityHandle, relayHex, pushChannelHashes(app))
-            return
-        }
-        if (meshRelayHex != null) return
-        val hash = RetichatBridge.notifyRelayStart(identityHandle, object : MeshWakeCallback {
-            override fun onWake(payload: ByteArray) = onMeshWake(app, payload)
-        }) ?: run {
-            Log.e(MeshWake.TAG, "Own relay did not start: ${RetichatBridge.lastError()}")
-            return
-        }
-        val relayHex = hash.toHex()
-        meshRelayHex = relayHex
-        UserPreferences.setMeshWakeRelayHex(app, relayHex)
-        val channels = if (withChannels) pushChannelHashes(app) else emptyList()
-        RfedNotifyRegistrar.registerMeshRelay(app, identityHandle, relayHex, channels)
-        Log.i(MeshWake.TAG, "Own relay ${relayHex.take(8)} hosted; its registration is owed to RFed")
+        if (!wanted) return
+        RfedNotifyRegistrar.hostWake(app) { opened -> onMeshWake(app, opened) }
     }
 
-    /** The channels whose push toggle is on (RfedChannelClient.enableChannelPush). */
-    private fun pushChannelHashes(app: RetichatApp): List<ByteArray> =
-        UserPreferences.getChannelPushEnabled(app).mapNotNull { FcmTokenRegistrar.hexToBytes(it) }
-
     /**
-     * A wake RFed sent to this device's own relay over the mesh (MeshWake),
-     * on a Transport thread. A wake for another receiver is ignored, as is a
-     * channel wake for a channel not joined here; any other collects what
-     * RFed holds, in order: the distro queue, then propagation, then the
-     * channels with push on ([RfedCollect]). Not WakeWorker: over LoRa its
-     * 25 s budget ran out on its pull of every channel, and the sync never
-     * ran (staging, 2026-11-05). One line in the log for each.
+     * A wake RFed sent to this device's own wake address over the mesh
+     * (MeshWake), opened with the alias, on a Transport thread. A wake that
+     * names no node of this device's is ignored (§6.3), as is a channel wake
+     * for a channel not joined here; any other collects what RFed holds, as
+     * the home node's hello lists it ([RfedCollect]). One line in the log for
+     * each.
      */
-    private fun onMeshWake(app: RetichatApp, payload: ByteArray) {
-        val wake = MeshWake.parse(payload)
+    private fun onMeshWake(app: RetichatApp, opened: String) {
+        val wake = MeshWake.parse(opened)
         val channelHash = wake?.channel
         when {
-            wake == null -> Log.i(MeshWake.TAG, "Mesh wake: unreadable, ignored")
-            !wake.receiver.contentEquals(selfDestHash) ->
-                Log.i(MeshWake.TAG, "Mesh wake for another receiver (${wake.receiver.toHex().take(8)}), ignored")
+            wake == null -> Log.i(MeshWake.TAG, "Mesh wake: not one this alias opens, ignored")
+            !wake.namesHome -> Log.i(MeshWake.TAG, "Mesh wake naming another node, ignored")
             channelHash == null -> {
                 val message = wake.message?.toHex()?.take(16) ?: "-"
                 Log.i(MeshWake.TAG, "Mesh wake from RFed for message $message: collecting")

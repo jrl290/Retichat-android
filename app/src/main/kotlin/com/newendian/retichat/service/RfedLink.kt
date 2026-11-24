@@ -1,54 +1,54 @@
 package com.newendian.retichat.service
 
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
+import android.widget.Toast
 import com.newendian.retichat.RetichatApp
 import com.newendian.retichat.bridge.AppLinkInboundRequestCallback
 import com.newendian.retichat.bridge.RetichatBridge
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
 
 /**
- * `rfed.link`: one held link to the RFed node that carries every RFed
- * operation, both ways (RFed-spec/Link.md). The client's requests go as
+ * `rfed.link`: one held link to each RFed node this device uses, carrying
+ * every RFed operation both ways (RFed-spec-next `RFed.md` §3). Once the link
+ * is up it identifies as this device and says `/hello` (§3.1, §3.2), and
+ * app-links reports it ACTIVE only once the node accepts that hello: every
+ * request after it is this device's at the node. The device's requests go as
  * requests on their path (`/channel/subscribe`, `/channel/publish`,
- * `/distro/pull`, ...); the node's pushes come back on the same link as
- * requests to `/channel/delivery` (channel posts; `/delivery` from a node
- * before the 2026-11-13 revision), `/lxmf/delivery` (LXMF messages for this
- * device or its distro) and `/notify` (a wake), and this client's answer to
- * each is the delivery proof. With a node of protocol version 2 the link also
- * carries the router's LXMF propagation ([RfedPropagationCarrier]), so this
- * device holds no second link to the node's `lxmf.propagation`.
+ * `/distro/pull`, ...). The node's pushes come back on the same link as
+ * requests to `/channel/delivery` (a post) and `/lxmf/delivery` (an LXMF
+ * message for this device or for its Distro); the taker's yes is the proof of
+ * delivery, and app-links answers it in the standard's form (§3.4). The
+ * router's LXMF propagation goes on the link too ([RfedPropagationCarrier]),
+ * so this device holds no second link to the node's `lxmf.propagation` (§8).
  *
- * Before 2026-10-18 Android used a destination per operation: a link per
- * aspect, publishes as unanswered DATA, and pushes on two stream links.
- * The web moved to rfed.link in September (Retichat-js `_rfedRequest`,
- * `_onRfedLinkPush`); this is its port.
+ * The hello's answer lists what the node holds for the device (§3.2); what
+ * follows it is [RfedHello]'s.
  *
- * The link identifies as this device once established, before ACTIVE, so
- * the pulls that authenticate by link identity can follow at once, and its
- * push handlers are set before the link is created (a link captures its
- * destination at creation). Pushes are bound per link: every ACTIVE edge
- * sends the stream-open requests again.
+ * This app uses only nodes that announce version 3 (§11.1). A node chosen in
+ * Settings that announces an old version gives way to the default node, and
+ * the user is told (James, 2026-11-24: "Use the default"); a channel on an
+ * old-version node moves to this device's node (RfedChannelClient). The iOS
+ * app has the same (RfedLink.swift).
  *
  * Over a slow route the device holds no link ([holdsNoLink], James
  * 2026-11-05: "for LoRa/Slow connections we can't maintain a link to
- * RFed"): RFed wakes its own wake address instead of pushing (MeshWake),
- * the link opens for requests only, and it closes once none waits.
+ * RFed"): RFed wakes its own wake address instead of pushing (MeshWake), the
+ * link opens for requests only, and it closes once none waits.
  */
 object RfedLink {
 
     private const val TAG = "RfedLink"
 
-    /** The channel push (RFed-spec/Link.md), from a node of protocol version 2. */
+    /** The node's pushes (§3.4). */
     const val PUSH_CHANNEL_DELIVERY = "/channel/delivery"
-    /** The channel push's name before the 2026-11-13 revision, deprecated: older nodes push it. */
-    const val PUSH_DELIVERY = "/delivery"
     const val PUSH_LXMF = "/lxmf/delivery"
-    const val PUSH_NOTIFY = "/notify"
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + logEscapedExceptions(TAG))
 
@@ -61,75 +61,89 @@ object RfedLink {
     /** Others that follow a node's link status (the registrations owed on it): node → owner → handler. */
     private val statusListeners = mutableMapOf<String, MutableMap<String, (Int) -> Unit>>()
 
+    /** Each node's answer to the last hello it accepted (§3.2). */
+    private val hellos = java.util.concurrent.ConcurrentHashMap<String, JSONObject>()
+
+    /** The nodes found in this process to announce an old version (§11.1). */
+    private val oldNodes = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
     /**
      * Follow [nodeHex]'s rfed.link status as [owner] (one handler per owner,
-     * replaced on a repeat). ConnectionStateManager keeps one status handler
-     * per destination, and on rfed.link that one is this object's.
+     * replaced on a repeat); null removes it. ConnectionStateManager keeps one
+     * status handler per destination, and on rfed.link that one is this object's.
      */
-    fun setStatusListener(nodeHex: String, owner: String, handler: (Int) -> Unit) {
+    fun setStatusListener(nodeHex: String, owner: String, handler: ((Int) -> Unit)?) {
         synchronized(statusListeners) {
-            statusListeners.getOrPut(nodeHex.lowercase()) { mutableMapOf() }[owner] = handler
+            val forNode = statusListeners.getOrPut(nodeHex.lowercase()) { mutableMapOf() }
+            if (handler != null) forNode[owner] = handler else forNode.remove(owner)
         }
     }
 
+    fun normal(nodeHex: String): String = nodeHex.trim().lowercase()
+
     /** The `rfed.link` destination hash of [nodeHex]. */
     fun destHash(nodeHex: String): ByteArray? =
-        RfedChannelClient.rfedDestHash(nodeHex.lowercase(), "rfed", listOf("link"))
+        RfedChannelClient.rfedDestHash(normal(nodeHex), "rfed", listOf("link"))
             ?.let { FcmTokenRegistrar.hexToBytes(it) }
 
-    /**
-     * The protocol version [nodeHex] announces on its rfed.link (RFed SPEC
-     * §12), from the announce the stack holds; 0 when none is known.
-     */
-    fun protocolVersion(nodeHex: String): Int =
-        destHash(nodeHex)?.let { RetichatBridge.rfedNodeProtocolVersion(it) } ?: 0
+    /** Whether [nodeHex]'s announce is held and is not version 3's (§11.1); a node not heard yet is not taken for old. */
+    fun announcesOldVersion(nodeHex: String): Boolean {
+        val node = RfedProtocol.node(normal(nodeHex)) ?: return false
+        return node.heard && !node.usable
+    }
 
     /** Whether [nodeHex]'s rfed.link is ACTIVE now. */
     fun isActive(nodeHex: String): Boolean =
         destHash(nodeHex)?.let { ConnectionStateManager.appLinkStatus(it) } == RetichatBridge.AppLinkStatus.ACTIVE
 
+    /** The answer to [nodeHex]'s last accepted hello, if any this stack. */
+    fun hello(nodeHex: String): JSONObject? = hellos[normal(nodeHex)]
+
     /**
      * Set up the link to [nodeHex] (once per node and identity) and start
-     * opening it. Returns its destination hash, or null with no identity or
-     * a bad node hash.
+     * opening it. Returns its destination hash, or null with no identity, a
+     * bad node hash, or a node of an old version.
      */
     suspend fun ensure(app: RetichatApp, nodeHex: String): ByteArray? {
-        val node = nodeHex.lowercase()
+        val node = normal(nodeHex)
         val dest = destHash(node) ?: return null
+        if (announcesOldVersion(node)) {
+            oldVersion(app, node)
+            return null
+        }
         val identityHandle = StackRuntime.identityHandle
         if (identityHandle == 0L) return null
         val setup = setUpOnce(setUp, node, identityHandle) {
             RetichatBridge.appLinkSetOutboundSetup(
                 identityHandle,
                 dest,
-                // Both channel push names: a node of version 2 pushes the
-                // new one to a client that binds saying so, an older node
-                // the old one (RFed-spec/Link.md).
-                listOf(PUSH_CHANNEL_DELIVERY, PUSH_DELIVERY, PUSH_LXMF, PUSH_NOTIFY),
+                listOf(PUSH_CHANNEL_DELIVERY, PUSH_LXMF),
                 object : AppLinkInboundRequestCallback {
                     override fun onRequest(path: String, data: ByteArray): Boolean = onPush(app, path, data)
                 },
-            )
+            ) &&
+                // §3.1: the hello on each new link, after its identify. The
+                // node serves this device here (`active`); a backup's silent
+                // registration comes with stage 7 of the move.
+                RfedProtocol.setHello(dest, active = true, since = null) { json ->
+                    scope.launch { helloAnswered(app, node, json) }
+                }
         }
         if (setup is Setup.Failed) {
-            // Opened without its setup, the link would not identify (rfed
-            // refuses the pulls) and would have no /delivery handler (rfed
-            // cannot push on it): it is not opened, and the next request tries
-            // the setup again.
+            // Opened without its setup, the link would not identify and would
+            // say no hello (the node refuses every request): it is not opened,
+            // and the next request tries the setup again.
             val why = setup.error?.toString() ?: RetichatBridge.lastError()
             Log.e(TAG, "rfed.link setup failed for ${node.take(8)}, link not opened: $why", setup.error)
             return null
         }
         if (setup == Setup.Fresh) {
-            // What the node announced, remembered from before, decides at
-            // once where the router's propagation goes; each ACTIVE edge
-            // decides again.
             RfedPropagationCarrier.sync(app, node)
             ConnectionStateManager.setAppLinkStatusHandler(dest) { status ->
                 val listeners = synchronized(statusListeners) { statusListeners[node]?.values?.toList().orEmpty() }
                 listeners.forEach { runCatching { it(status) } }
                 if (status != RetichatBridge.AppLinkStatus.ACTIVE) return@setAppLinkStatusHandler
-                scope.launch { bind(app, node) }
+                scope.launch { onActive(app, node) }
             }
         }
         if (ConnectionStateManager.appLinkStatus(dest) != RetichatBridge.AppLinkStatus.ACTIVE) {
@@ -173,7 +187,7 @@ object RfedLink {
     }
 
     /**
-     * A request on [nodeHex]'s rfed.link. Returns the response bytes, or null
+     * A request on [nodeHex]'s rfed.link. Returns the answer's bytes, or null
      * when the link or the request failed inside the 5 s budget.
      */
     suspend fun request(app: RetichatApp, nodeHex: String, path: String, payload: ByteArray): ByteArray? {
@@ -184,15 +198,31 @@ object RfedLink {
     }
 
     /**
+     * The cost of a post at [nodeHex] (§4.2): a VIP's own, from the node's
+     * last hello, else the cost its announce gives (§2); null when neither is
+     * known, or the node asks none.
+     */
+    fun postCost(nodeHex: String): Int? {
+        val node = normal(nodeHex)
+        hellos[node]?.let { if (!it.isNull("vip_cost") && it.has("vip_cost")) return it.optInt("vip_cost") }
+        return RfedProtocol.node(node)?.cost
+    }
+
+    /** Ask the network for [nodeHex]'s announce: a post refused `stamp_invalid` may have met a changed cost (§4.2). */
+    fun askForAnnounce(nodeHex: String) {
+        destHash(nodeHex)?.let { RetichatBridge.transportRequestPath(it) }
+    }
+
+    /**
      * Whether this device holds no link to [nodeHex]: its route was measured
      * slow (ConnectionStateManager.slowRouteSend) and it hosts its own wake
-     * address (MeshWake), so RFed wakes it when something waits. Then nothing
-     * opens the link just to be pushed to.
+     * address (RfedNotifyRegistrar), so RFed wakes it when something waits.
+     * Then nothing opens the link just to be pushed to.
      */
     fun holdsNoLink(nodeHex: String): Boolean {
         val dest = destHash(nodeHex) ?: return false
         return RetichatBridge.appLinkRouteSpeed(dest) == RetichatBridge.RouteSpeed.SLOW &&
-            StackRuntime.meshRelayHex != null
+            RfedNotifyRegistrar.hostsMeshRelay
     }
 
     /**
@@ -203,7 +233,7 @@ object RfedLink {
      * pull, every pull opened a link of its own over LoRa).
      */
     suspend fun <T> holding(nodeHexes: Collection<String>, block: suspend () -> T): T {
-        val nodes = nodeHexes.map { it.lowercase() }.toSet()
+        val nodes = nodeHexes.map { normal(it) }.toSet()
         nodes.forEach { runs.merge(it, 1, Int::plus) }
         try {
             return block()
@@ -222,7 +252,7 @@ object RfedLink {
      * no run holds it and no other request waits its turn on it.
      */
     private fun closeIfIdle(nodeHex: String, dest: ByteArray) {
-        if (!holdsNoLink(nodeHex) || runs.containsKey(nodeHex.lowercase()) ||
+        if (!holdsNoLink(nodeHex) || runs.containsKey(normal(nodeHex)) ||
             !ConnectionStateManager.slowRouteIdle(dest) ||
             ConnectionStateManager.appLinkStatus(dest) == RetichatBridge.AppLinkStatus.NONE
         ) return
@@ -230,109 +260,80 @@ object RfedLink {
         ConnectionStateManager.closeAppLink(dest)
     }
 
-    /**
-     * rfed's refusal of a pull (`/channel/pull`, `/distro/pull`), named: an
-     * error is a msgpack integer (RFed-rust lxmf_propagation::encode_error),
-     * 0xF0 as uint8 `cc f0`, with the LXMF reference codes (LXMF/LXMPeer.py).
-     * Null for anything else, a page among them.
-     */
-    internal fun pullRefusal(resp: ByteArray): String? {
-        val code = when {
-            resp.size == 2 && resp[0] == 0xcc.toByte() -> resp[1].toInt() and 0xff
-            resp.size == 1 && resp[0] >= 0 -> resp[0].toInt()
-            else -> return null
-        }
-        val name = when (code) {
-            0xf0 -> "link not identified"
-            0xf1 -> "no access"
-            0xf3 -> "invalid key"
-            0xf4 -> "invalid request data"
-            0xf5 -> "invalid stamp"
-            0xf6 -> "throttled"
-            0xfd -> "not found"
-            0xfe -> "timed out"
-            else -> "an unknown error"
-        }
-        return "$name (0x%02X)".format(code)
-    }
-
     /** The stack stopped: the next stack sets every link up again with its own identity. */
     fun reset() {
         synchronized(setUp) { setUp.clear() }
         synchronized(statusListeners) { statusListeners.clear() }
+        hellos.clear()
     }
 
-    /**
-     * A fresh link: bind it for LXMF and channel pushes (Link.md "The client
-     * re-binds on every link"). A link this device doesn't hold
-     * ([holdsNoLink]) opened for requests and closes after them: what RFed
-     * holds is collected in order instead, the channels with push on only
-     * ([RfedCollect]).
-     */
-    private suspend fun bind(app: RetichatApp, node: String) {
-        // The path response before the link carried the node's announce:
-        // its protocol version decides where the router's propagation goes.
+    /** A fresh link is ACTIVE (its hello accepted): the carrier, and the posts that waited for a link. */
+    private fun onActive(app: RetichatApp, node: String) {
         RfedPropagationCarrier.sync(app, node)
-        // The posts queued or held for a link go on its every ACTIVE edge;
-        // launched, they wait for none of the binding below.
         app.rfedChannelClient.onRfedLinkActive()
-        if (holdsNoLink(node)) {
-            RfedCollect.request(app, "rfed.link opened", linkOpened = true)
+    }
+
+    /** The node's answer to the hello on a new link (§3.2). One not accepted closed the link (app-links). */
+    private suspend fun helloAnswered(app: RetichatApp, node: String, json: String) {
+        val answer = runCatching { JSONObject(json) }.getOrNull() ?: JSONObject()
+        if (!answer.optBoolean("ok")) {
+            hellos.remove(node)
+            Log.i(TAG, "${node.take(8)}: hello not accepted (${answer.optString("reason", "an unreadable answer")})")
+            if (announcesOldVersion(node)) oldVersion(app, node)
             return
         }
-        bindPushes(app, node)
-        // What the node deferred while the link was down, collected now
-        // instead of on a wake or rfed's re-send (~30 min late on 10-19).
-        // Last: a page can take the request's 5 s.
-        try {
-            app.rfedChannelClient.pullDeferredForNode(node)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "channel pull on rfed.link ACTIVE failed", e)
-        }
+        hellos[node] = answer
+        RfedHello.take(app, node, answer)
     }
 
     /**
-     * Ask the node to push on this link: the propagation stream opens first,
-     * with its pull of the distro queue (PropagationStream.sendOpen), then the
-     * channel stream (James, 2026-11-05: "distro and propagation should be
-     * first").
+     * [node] announces an old version, which this app does not use (§11.1):
+     * its link is closed, and a channel there moves to this device's node. The
+     * node chosen in Settings gives way to the default, the user is told, and
+     * the service starts again on the default (James, 2026-11-24: "Use the
+     * default").
      */
-    private suspend fun bindPushes(app: RetichatApp, node: String) {
-        try {
-            PropagationStream.onLinkActive(app, node)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "propagation stream open on rfed.link failed", e)
+    private suspend fun oldVersion(app: RetichatApp, node: String) {
+        if (!oldNodes.add(node)) return
+        val version = RfedProtocol.node(node)?.version
+        Log.i(TAG, "${node.take(8)} announces version ${version ?: "unknown"}: an old-version node, not used (§11.1)")
+        destHash(node)?.let { dest ->
+            if (synchronized(setUp) { setUp.containsKey(node) }) ConnectionStateManager.closeAppLink(dest)
         }
-        try {
-            app.rfedChannelClient.sendChannelStreamConfigForNode(node)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "channel stream open on rfed.link failed", e)
+        val chosen = UserPreferences.getRfedNodeIdentityHash(app)
+        if (chosen == node && node != UserPreferences.DEFAULT_RFED_NODE_IDENTITY_HASH) {
+            UserPreferences.setRfedNodeIdentityHash(app, "")
+            Log.i(TAG, "the chosen node ${node.take(8)} is of an old version: the default node " +
+                "${UserPreferences.DEFAULT_RFED_NODE_IDENTITY_HASH.take(8)} is used")
+            Handler(Looper.getMainLooper()).post {
+                Toast.makeText(app, "Your RFed node runs an older version, so Retichat now uses its default node", Toast.LENGTH_LONG).show()
+            }
+            scope.launch { StackRuntime.restart(app) }
+            return
         }
+        app.rfedChannelClient.moveChannels(offOldNode = node)
     }
 
     /**
-     * A push from the node. True only when this device now holds the blob;
-     * false is a refusal the node records instead of deferring (Link.md
-     * "The response is the delivery proof"). Runs on a link worker thread,
-     * which waits for the answer.
+     * A push from the node. True only when this device now holds the item;
+     * false is a refusal, `[false, "failed"]` on the link (§3.4). Runs on a
+     * link worker thread, which waits for the answer.
      */
     private fun onPush(app: RetichatApp, path: String, data: ByteArray): Boolean = try {
         when (path) {
-            PUSH_CHANNEL_DELIVERY, PUSH_DELIVERY -> runBlocking(Dispatchers.IO) { app.rfedChannelClient.dispatchInboundBlob(data) }
-            PUSH_LXMF -> runBlocking(Dispatchers.IO) { PropagationStream.onLinkPush(app, data) }
-            PUSH_NOTIFY -> {
-                // A wake: something was deferred for this device, collected with
-                // /distro/pull. Acknowledged at once; the pull is its own request
-                // (Retichat-js _onRfedLinkPush).
-                scope.launch { if (DistroManager.deliveryHashHex != null) RfedDistroClient.pull(app) }
-                true
+            PUSH_CHANNEL_DELIVERY -> {
+                // [channel, post]: handed on as today's blob, channel then post.
+                val push = RfedProtocol.readPush(path, data)
+                val channel = push?.optString("channel")?.let { RfedProtocol.bytes(it) }
+                val post = push?.optString("post")?.let { RfedProtocol.bytes(it) }
+                if (channel == null || channel.size != 16 || post == null) {
+                    Log.w(TAG, "$path: not [channel, post] (${data.size} bytes): refused")
+                    false
+                } else {
+                    runBlocking(Dispatchers.IO) { app.rfedChannelClient.dispatchInboundBlob(channel + post) }
+                }
             }
+            PUSH_LXMF -> runBlocking(Dispatchers.IO) { PropagationStream.onLinkPush(app, data) }
             else -> false
         }
     } catch (e: Exception) {

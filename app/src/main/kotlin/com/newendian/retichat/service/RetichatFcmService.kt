@@ -28,7 +28,7 @@ class RetichatFcmService : FirebaseMessagingService() {
     override fun onNewToken(token: String) {
         Log.i(TAG, "FCM token refreshed: ${token.take(12)}…")
         UserPreferences.setFcmDeviceToken(applicationContext, token)
-        // Re-register with fcm.register so the new token replaces the old.
+        // Register the new token at the push bridge (FcmTokenRegistrar).
         val app = applicationContext as? RetichatApp ?: return
         app.applicationScope.launch(Dispatchers.IO) {
             StackRuntime.holding(applicationContext) { acquired ->
@@ -43,7 +43,9 @@ class RetichatFcmService : FirebaseMessagingService() {
         Log.i(TAG, "FCM wakeup received (data=${remoteMessage.data.size} keys)")
         // The wake itself is the signal — enqueue an expedited worker that
         // will pull whatever's pending. Doing the work inline here would
-        // race against the OS killing this process.
-        WakeWorker.enqueue(applicationContext)
+        // race against the OS killing this process. The push carries the wake
+        // (RFed-spec-next RFed.md §6.4: `data.wake`, base64), which the worker
+        // opens with the alias.
+        WakeWorker.enqueue(applicationContext, remoteMessage.data["wake"])
     }
 }

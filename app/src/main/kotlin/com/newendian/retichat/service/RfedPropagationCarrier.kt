@@ -2,79 +2,73 @@ package com.newendian.retichat.service
 
 import android.util.Log
 import com.newendian.retichat.RetichatApp
-import com.newendian.retichat.bridge.PropagationCarrierCallback
 import com.newendian.retichat.bridge.RetichatBridge
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.launch
 
 /**
- * LXMF propagation over rfed.link (RFed-spec/Link.md, "LXMF propagation on
- * `rfed.link`", 2026-11-13). An RFed node that announces protocol version 2
- * takes the router's uploads and message get as requests on its rfed.link, so
- * this device holds one link to the node and none to its `lxmf.propagation`.
- *
- * The router hands each request here, and it goes as every other request on
- * the link does ([RfedLink.request]): over a slow route the link opens for it
- * and closes once nothing waits. With a node that announces version 1, or
- * none yet, the carrier is removed and the router links to
- * `lxmf.propagation` as before.
+ * The router's LXMF propagation on rfed.link (RFed-spec-next `RFed.md` §8):
+ * every node of this standard takes LXMF's upload and get as requests on its
+ * link, so this device holds one link to the node and none to its
+ * `lxmf.propagation`. The carrier itself is app-links' (retichat-jni
+ * `rfed_carrier`): it goes on the held link, and the router stamps each upload
+ * at the cost the carrier gives, LXMF's cost at the node less its flexibility,
+ * read from the node's `lxmf.propagation` announce (§8; 8 at a node of this
+ * standard). Until that announce is heard no carrier is set: the path is
+ * asked for, and the announce's arrival sets it ([listen]). The iOS app has
+ * the same (RfedLink.swift).
  */
 object RfedPropagationCarrier {
 
     private const val TAG = "RfedPropagation"
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + logEscapedExceptions(TAG))
-
-    /** The `lxmf.propagation` the carrier is installed for (hex). */
-    @Volatile
-    private var carried: String? = null
+    /** The `lxmf.propagation` the carrier is set for (hex), and its cost. */
+    @Volatile private var carried: String? = null
+    @Volatile private var carriedCost: Int? = null
+    @Volatile private var listening = false
 
     /** Whether the router's propagation to [node] (an `lxmf.propagation` hash) goes on rfed.link. */
     fun carries(node: ByteArray): Boolean = carried == node.joinToString("") { "%02x".format(it) }
 
     /**
-     * Install the router's carrier to [nodeHex]'s rfed.link when the node
-     * announces version 2 with a propagation stamp cost, and remove it
-     * otherwise; only for the RFed node this device propagates through
-     * (Settings, else the default). Returns the `lxmf.propagation` hash the
-     * carrier reaches: the router uses it while that is its propagation node.
+     * Set the router's carrier to [nodeHex]'s rfed.link at the cost LXMF's
+     * announce there asks, or take it away from a node of an old version; only
+     * for the node this device propagates through (Settings, else the
+     * default). Returns the `lxmf.propagation` hash the carrier reaches: the
+     * router uses it while that is its propagation node.
      */
     fun sync(app: RetichatApp, nodeHex: String): ByteArray? {
-        val node = nodeHex.lowercase()
-        // Only the RFed node this device propagates through decides: it also
-        // links to the nodes its channels live on, and a carrier to one of
-        // those would take this one's place.
-        if (node != UserPreferences.getEffectiveRfedNodeIdentityHash(app).lowercase()) return null
+        listen(app)
+        val node = RfedLink.normal(nodeHex)
+        // Only the node this device propagates through decides: it also links
+        // to the nodes its channels live on.
+        if (node != RfedLink.normal(UserPreferences.getEffectiveRfedNodeIdentityHash(app))) return null
         val router = StackRuntime.routerHandle
-        val dest = RfedLink.destHash(node)
-        if (router == 0L || dest == null) return null
-        val propagation = RetichatBridge.routerSyncRfedCarrier(router, dest, object : PropagationCarrierCallback {
-            override fun onRequest(token: Long, path: String, data: ByteArray) {
-                scope.launch {
-                    var answer: ByteArray? = null
-                    try {
-                        answer = RfedLink.request(app, node, path, data)
-                    } finally {
-                        // Answered once, whatever happened: the router does
-                        // not wait on a request that ended.
-                        RetichatBridge.propagationCarrierComplete(token, answer)
-                    }
-                }
-            }
-        })
-        val now = propagation?.joinToString("") { "%02x".format(it) }
-        if (now != carried) {
-            carried = now
-            Log.i(
-                TAG,
-                if (now != null) "${node.take(8)}: LXMF propagation on rfed.link (protocol version 2)"
-                else "${node.take(8)}: LXMF propagation on lxmf.propagation",
-            )
+        val identity = RfedProtocol.bytes(node)?.takeIf { it.size == 16 }
+        if (router == 0L || identity == null) return null
+        val known = RfedProtocol.node(node)
+        val cost = known?.takeIf { !(it.heard && !it.usable) }?.lxmfAsks
+        if (cost == null && known?.lxmfAsks == null) {
+            // LXMF's terms are read from its announce (§8): asked for here, and
+            // its arrival calls this again.
+            known?.propagation?.let { RetichatBridge.transportRequestPath(it) }
+        }
+        // Set on every call: a new stack's router has none.
+        val set = RfedProtocol.setCarrier(router, if (cost != null) identity else null, maxOf(0, cost ?: 0))
+        val was = carried to carriedCost
+        carried = if (set && cost != null) known?.propagation?.joinToString("") { "%02x".format(it) } else null
+        carriedCost = if (carried != null) cost else null
+        if (carried != was.first || carriedCost != was.second) {
+            Log.i(TAG, "${node.take(8)}: LXMF propagation " +
+                if (carried != null) "on rfed.link, stamped at $cost" else "not carried: LXMF's terms there not heard yet")
             // What the distro outbox owes follows the propagation to its link.
             DistroOutboxRuntime.linkChanged()
         }
-        return propagation
+        return if (carried != null) known?.propagation else null
+    }
+
+    /** Each `lxmf.propagation` announce heard with LXMF's terms syncs the carrier for its node: the event the carrier waits for. */
+    private fun listen(app: RetichatApp) {
+        if (listening) return
+        listening = true
+        RfedProtocol.onPropagationHeard { node -> sync(app, node) }
     }
 }

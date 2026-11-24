@@ -7,17 +7,17 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
 /**
- * What RFed holds for this device, collected in one order (James,
- * 2026-11-05: "distro and propagation should be first"): the distro queue,
- * then the messages waiting on the propagation node, then the channels with
- * push on, the ones RFed wakes this device for (RfedNotifyRegistrar). The
- * other channels wait until they are opened.
+ * What RFed holds for this device, collected as the home node's hello lists
+ * it (RFed-spec-next RFed.md §3.2), in one order (James, 2026-11-05: "distro
+ * and propagation should be first"): the Distro queue, then LXMF, then the
+ * channels; over a slow route only those with push on, the ones RFed wakes
+ * this device for, and the others wait until they are opened ([RfedHello]).
  *
  * It is how a device that holds no link to RFed ([RfedLink.holdsNoLink])
- * collects: on a wake from RFed over the mesh (MeshWake), on each link the
- * device opens for its requests, and at the 6-hour check. The collection is
- * one run on rfed.link ([RfedLink.holding]): the link opens once for it and
- * closes when it ends.
+ * collects: on a wake from RFed over the mesh (MeshWake) or by FCM, and at the
+ * 6-hour check. A link the device opens for its requests says the hello
+ * itself. The collection is one run on rfed.link ([RfedLink.holding]): the
+ * link opens once for it and closes when it ends.
  *
  * One collection at a time. A link that opens while one runs was opened by
  * it, and is covered by it; a wake while one runs may name a message stored
@@ -86,27 +86,14 @@ object RfedCollect {
         }
     }
 
+    /**
+     * The hello on the home node's link, said again or on a link opened for it:
+     * its answer lists what waits, and [RfedHello] pulls it in James's order
+     * (RFed-spec-next RFed.md §3.2). Returns when that run has ended.
+     */
     private suspend fun collect(app: RetichatApp, why: String) {
         val node = UserPreferences.getEffectiveRfedNodeIdentityHash(app)
-        Log.i(TAG, "collecting ($why): the distro queue, then propagation, then the channels with push on")
-        RfedLink.holding(node) {
-            if (DistroManager.hasDistro) {
-                try {
-                    RfedDistroClient.pull(app)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Log.w(TAG, "distro pull failed", e)
-                }
-            }
-            try {
-                PropagationSync.runOnce(app)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w(TAG, "propagation sync failed", e)
-            }
-            app.rfedChannelClient.pullPushChannels()
-        }
+        Log.i(TAG, "collecting ($why): the hello says what waits")
+        RfedHello.collect(app, node)
     }
 }

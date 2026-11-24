@@ -41,7 +41,6 @@ object RfedDistroClient {
     private const val PULL_ROUNDS_MAX = 8
     /** destHash is null only for a set RFed node identity hash that is not 32 hex characters (an unset one is the default). */
     private const val NO_NODE = "the RFed node identity hash set here is not 32 hex characters"
-    private const val PULL_AFTER_REGISTER_MS = 7_000L
     // Its launches pull and handle distro blobs (register's pull): what escapes
     // one is logged, never the process's end (RemoteInput.kt).
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + logEscapedExceptions(TAG))
@@ -71,7 +70,6 @@ object RfedDistroClient {
 
     @Volatile private var registerInFlight = false
     @Volatile private var registeredForHandle: Long = 0L
-    private val statusHandlerArmed = mutableSetOf<String>()
 
     /** The stack went down: the next start registers again (the node may differ). */
     fun onStackStopped() {
@@ -79,16 +77,64 @@ object RfedDistroClient {
         _status.value = Status()
     }
 
-    /** Called at stack start and after generate/import. No-op without a distro. */
+    /**
+     * After a generate or an import: enrol this device under the loaded
+     * Distro at the home node, once per Distro and stack run, when the node's
+     * hello did not list it (§5.1). At a start the hello decides ([atHello]),
+     * so nothing goes before the home node's hello is in. No-op without a
+     * Distro.
+     */
     fun registerIfNeeded(context: Context) {
         val distro = DistroManager.identityHandle
         if (distro == 0L) return
         if (registeredForHandle == distro) return
-        scope.launch { register(context) }
+        val node = rfedNode(context) ?: return
+        if (RfedLink.hello(node) == null) {
+            Log.i(TAG, "registration waits for the home node's hello")
+            return
+        }
+        scope.launch { register(context, atHello = false) }
     }
 
-    /** Register this device for the loaded distro, then publish its announce. */
-    suspend fun register(context: Context): Boolean = withContext(Dispatchers.IO) {
+    /**
+     * What the home node's hello says of the Distro (§3.2, list 2), brought in
+     * step: registered there, or registered now; its announce handed in when
+     * the node holds none, or a day or more after the last (§5.2); a
+     * registration under a Distro this device no longer holds removed. The
+     * pull is RfedHello's, after this.
+     */
+    suspend fun atHello(context: Context, node: String, listed: Map<String, Boolean>, unregister: List<String>) {
+        if (RfedLink.normal(node) != rfedNode(context)) return
+        for (distroHex in unregister) {
+            val gone = unregisterAddress(context, distroHex)
+            Log.i(TAG, "the node listed a registration under ${distroHex.take(8)}, not held here: ${if (gone) "removed" else "not removed"}")
+        }
+        val distro = DistroManager.identityHandle
+        val mine = DistroManager.deliveryHashHex?.lowercase()
+        if (distro == 0L || mine == null) return
+        val holdsAnnounce = listed[mine]
+        if (holdsAnnounce == null) {
+            register(context, atHello = true)
+            return
+        }
+        registeredForHandle = distro
+        _status.value = _status.value.copy(registered = true, lastError = null)
+        val dayGone = System.currentTimeMillis() - UserPreferences.getDistroAnnouncedAt(context, node) >= 24 * 3600 * 1000L
+        if (!holdsAnnounce || dayGone) publishAnnounce(context, node, distro)
+        else _status.value = _status.value.copy(announced = true)
+    }
+
+    /**
+     * Register this device under the loaded Distro, then hand the node the
+     * Distro's announce; after an import or a new Distro, then pull. At a
+     * hello the pull is RfedHello's.
+     *
+     * RFed-spec-next RFed.md §5.1: `/distro/register` [the Distro's public key,
+     * its signature over this device's public key]; the link's identity is the
+     * device. The announce (§5.2) is what makes the address resolvable and
+     * marks it a Distro: the node only ever learns the Distro's public key.
+     */
+    suspend fun register(context: Context, atHello: Boolean = false): Boolean = withContext(Dispatchers.IO) {
         val distro = DistroManager.identityHandle
         val device = StackRuntime.identityHandle
         if (distro == 0L || device == 0L) return@withContext false
@@ -97,23 +143,24 @@ object RfedDistroClient {
         try {
             val node = rfedNode(context) ?: return@withContext fail(NO_NODE)
             val app = context.applicationContext as? RetichatApp ?: return@withContext fail(NO_NODE)
-            val payload = RetichatBridge.distroRegisterPayload(device, distro)
+            val devicePublicKey = RetichatBridge.identityPublicKey(device)
+                ?: return@withContext fail("register payload: no device key")
+            val payload = RfedProtocol.distroRegister(distro, devicePublicKey)
                 ?: return@withContext fail("register payload: ${RetichatBridge.lastError()}")
             val resp = RfedLink.request(app, node, "/distro/register", payload)
-            if (!DistroCodec.isAffirmative(resp)) {
-                armRetryOnActive(context, node)
-                // No answer is not a refusal (the truth rule): until 2026-10-10 a
-                // request that got no response read "RFed link not reachable".
-                return@withContext fail(DistroCodec.notAYes("registration", resp))
+            val (ok, reason) = RfedProtocol.accepted("/distro/register", resp)
+            if (!ok) {
+                // A refusal, or no answer, waits for the next hello: sending
+                // again at once would be a retry loop.
+                return@withContext fail("registration: ${reason ?: "no answer"}")
             }
             registeredForHandle = distro
             _status.value = _status.value.copy(registered = true, lastError = null)
             Log.i(TAG, "registered device with RFed (distro=${DistroManager.deliveryHashHex})")
             publishAnnounce(context, node, distro)
-            scope.launch {
-                delay(PULL_AFTER_REGISTER_MS)
-                pull(context)
-            }
+            // Whatever waits for a Distro just adopted: the announce's answer
+            // is the readiness event (DESIGN_PRINCIPLES.md §5, §7).
+            if (!atHello) pull(context)
             true
         } finally {
             registerInFlight = false
@@ -135,40 +182,50 @@ object RfedDistroClient {
     }
 
     private suspend fun publishAnnounce(context: Context, node: String, distro: Long) {
-        // [announce_name | nil, nil, [0xD0]]: the distro is anonymous unless
-        // the user filled in the public Announce Display Name.
+        // §5.2: a new announce of the Distro Address, made here; its app_data
+        // is today's [announce_name | nil, nil, [0xD0]]: the distro is
+        // anonymous unless the user filled in the public Announce Display Name.
         val announceName = UserPreferences.getAnnounceDisplayName(context)
-        val payload = RetichatBridge.distroAnnouncePayload(distro, announceName) ?: run {
+        val appData = RfedProtocol.distroAppData(announceName)
+        val payload = appData?.let { RfedProtocol.distroAnnounce(distro, it, null) } ?: run {
             Log.w(TAG, "announce payload: ${RetichatBridge.lastError()}")
             return
         }
         val app = context.applicationContext as? RetichatApp ?: return
         val resp = RfedLink.request(app, node, "/distro/announce", payload)
-        if (DistroCodec.isAffirmative(resp)) {
+        val (ok, reason) = RfedProtocol.accepted("/distro/announce", resp)
+        if (ok) {
             _status.value = _status.value.copy(announced = true)
-            Log.i(TAG, "RFed is now announcing the distro address")
+            UserPreferences.setDistroAnnouncedAt(context, RfedLink.normal(node), System.currentTimeMillis())
+            Log.i(TAG, "RFed accepted the Distro's announce")
         } else {
             // No answer (offline, the link not up inside its 5 s) is said as no
             // answer, a refusal with what came back. Until 2026-10-10 both read
             // "RFed refused the pre-signed announce (resp=null bytes)".
-            val said = DistroCodec.notAYes("pre-signed announce", resp)
+            val said = "Distro announce: ${reason ?: "no answer"}"
             _status.value = _status.value.copy(announced = false, lastError = said)
             Log.w(TAG, said)
         }
     }
 
-    /** Tell RFed this device no longer holds the distro (before forgetting it). */
+    /** Tell RFed this device no longer holds the distro (before forgetting it): `/distro/unregister` [Distro Address] (§5.1). */
     suspend fun unregister(context: Context): Boolean = withContext(Dispatchers.IO) {
         val distro = DistroManager.identityHandle
         val device = StackRuntime.identityHandle
         if (distro == 0L || device == 0L) return@withContext false
-        val node = rfedNode(context) ?: return@withContext false
-        val app = context.applicationContext as? RetichatApp ?: return@withContext false
-        val payload = RetichatBridge.distroRegisterPayload(device, distro) ?: return@withContext false
-        val resp = RfedLink.request(app, node, "/distro/unregister", payload)
+        val address = DistroManager.deliveryHashHex ?: return@withContext false
+        val ok = unregisterAddress(context, address)
         registeredForHandle = 0L
         _status.value = Status()
-        DistroCodec.isAffirmative(resp)
+        ok
+    }
+
+    private suspend fun unregisterAddress(context: Context, distroHex: String): Boolean {
+        val node = rfedNode(context) ?: return false
+        val app = context.applicationContext as? RetichatApp ?: return false
+        val payload = RfedProtocol.request(mapOf("path" to "/distro/unregister", "distro" to distroHex.lowercase())) ?: return false
+        val resp = RfedLink.request(app, node, "/distro/unregister", payload)
+        return RfedProtocol.accepted("/distro/unregister", resp).first
     }
 
     /**
@@ -226,20 +283,19 @@ object RfedDistroClient {
                     unfinished = it
                     return@drain null
                 }
-                // On rfed.link, identified as this device (Link.md "Identify").
-                val resp = RfedLink.request(app, node, "/distro/pull", DistroCodec.MSGPACK_NIL)
+                // §5.4: `/distro/pull`, answered [true, [message, ...], more]:
+                // every Distro's at once, each message from its Distro Address.
+                val request = RfedProtocol.request(mapOf("path" to "/distro/pull")) ?: return@drain null
+                val resp = RfedLink.request(app, node, "/distro/pull", request)
                 if (resp == null) {
                     unfinished = DistroPullRounds.noAnswer(stoppedSince = StackRuntime.stops != stops)
                     return@drain null
                 }
-                RfedLink.pullRefusal(resp)?.let { refusal ->
-                    unfinished = "rfed refused the pull: $refusal"
+                val (messages, more) = RfedProtocol.page("/distro/pull", resp) ?: run {
+                    unfinished = "rfed refused the pull: ${RfedProtocol.accepted("/distro/pull", resp).second ?: "unreadable"}"
                     return@drain null
                 }
-                val (pairs, more) = DistroCodec.decodePullResponse(resp) ?: run {
-                    unfinished = "malformed response (${resp.size} bytes)"
-                    return@drain null
-                }
+                val pairs = messages.map { it.copyOfRange(0, minOf(16, it.size)) to it }
                 // RFed drained this page as it served it: a blob that throws is
                 // dropped, and the rest of the page is still handled (PullPage).
                 PullPage.handleEach(pairs, { _, blob -> handleBlob(context, blob) }) { id, e ->
@@ -629,18 +685,6 @@ object RfedDistroClient {
             RetichatBridge.messageDestroy(h)
         }
         false
-    }
-
-    /** Register again on the next ACTIVE edge of [node]'s rfed.link, once. */
-    private fun armRetryOnActive(context: Context, node: String) {
-        synchronized(statusHandlerArmed) {
-            if (!statusHandlerArmed.add(node)) return
-        }
-        RfedLink.setStatusListener(node, "distro.register") { status ->
-            if (status != RetichatBridge.AppLinkStatus.ACTIVE) return@setStatusListener
-            val armed = synchronized(statusHandlerArmed) { statusHandlerArmed.remove(node) }
-            if (armed) scope.launch { register(context) }
-        }
     }
 
     /** The configured RFed node's identity hash, lowercased, or null when there is none. */

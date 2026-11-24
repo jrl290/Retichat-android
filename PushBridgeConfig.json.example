@@ -1,5 +1,4 @@
 {
-  "_comment": "Copy this file to app/src/main/assets/PushBridgeConfig.json and fill in the two 32-char hex destination hashes from your deployed fcm-bridge.",
-  "FCMRegistrationDestinationHash": "",
-  "FCMRelayDestinationHash": ""
+  "_comment": "Copy this file to app/src/main/assets/PushBridgeConfig.json and fill in the 32-char hex rfed.push destination hash of your deployed fcm-bridge (RFed-spec-next RFed.md section 6.4).",
+  "PushBridgeAddress": ""
 }

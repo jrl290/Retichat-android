@@ -14,7 +14,8 @@
 -keep interface com.newendian.retichat.bridge.PropagationLinkCallback { *; }
 -keep interface com.newendian.retichat.bridge.PropagationUploadCallback { *; }
 -keep interface com.newendian.retichat.bridge.InterfaceOnlineCallback { *; }
--keep interface com.newendian.retichat.bridge.PropagationCarrierCallback { *; }
+-keep interface com.newendian.retichat.bridge.RfedJsonCallback { *; }
+-keep interface com.newendian.retichat.bridge.RfedFlagCallback { *; }
 -keep interface com.newendian.retichat.bridge.DistroDirectCallback { *; }
 -keep interface com.newendian.retichat.bridge.DistroDirectSendCallback { *; }
 -keep class * implements com.newendian.retichat.bridge.MessageCallback { *; }
@@ -30,6 +31,7 @@
 -keep class * implements com.newendian.retichat.bridge.PropagationLinkCallback { *; }
 -keep class * implements com.newendian.retichat.bridge.PropagationUploadCallback { *; }
 -keep class * implements com.newendian.retichat.bridge.InterfaceOnlineCallback { *; }
--keep class * implements com.newendian.retichat.bridge.PropagationCarrierCallback { *; }
+-keep class * implements com.newendian.retichat.bridge.RfedJsonCallback { *; }
+-keep class * implements com.newendian.retichat.bridge.RfedFlagCallback { *; }
 -keep class * implements com.newendian.retichat.bridge.DistroDirectCallback { *; }
 -keep class * implements com.newendian.retichat.bridge.DistroDirectSendCallback { *; }

@@ -310,6 +310,39 @@ pub extern "system" fn Java_com_newendian_retichat_bridge_RetichatBridge_nativeR
     }
 }
 
+/// `nativeRfedOnPropagationHeard(callback: RfedJsonCallback): Int`: each node
+/// whose `lxmf.propagation` announce is heard with LXMF's terms, its identity
+/// hash (hex) to the callback (§8): the event the app hands its router the
+/// carrier on. One for the process. 0, or -1.
+#[no_mangle]
+pub extern "system" fn Java_com_newendian_retichat_bridge_RetichatBridge_nativeRfedOnPropagationHeard(
+    env: JNIEnv,
+    _class: JClass,
+    callback: JObject,
+) -> jint {
+    match json_callback(&env, &callback) {
+        Ok(heard) => {
+            rfed_app::on_propagation_heard(heard);
+            0
+        }
+        Err(e) => fail(e, -1),
+    }
+}
+
+/// `nativeRfedDistroAppData(announceName: ByteArray?): ByteArray?`: the app_data
+/// of the Distro's announce, which the standard leaves to the clients (§5.2):
+/// today's `[announce name | nil, nil, [SF_RFED_DISTRO]]`, the name cleaned
+/// with the announce rules; none for an empty name.
+#[no_mangle]
+pub extern "system" fn Java_com_newendian_retichat_bridge_RetichatBridge_nativeRfedDistroAppData(
+    env: JNIEnv,
+    _class: JClass,
+    announce_name: JByteArray,
+) -> jbyteArray {
+    let name = if announce_name.is_null() { Vec::new() } else { jbytes_to_vec(&env, &announce_name) };
+    vec_to_jbytes(&env, &lxmf_rust::distro::distro_announce_app_data((!name.is_empty()).then_some(&name[..])))
+}
+
 /// `nativeRfedNewIdentity(): ByteArray?`: a new identity's 64-byte private key, for the alias.
 #[no_mangle]
 pub extern "system" fn Java_com_newendian_retichat_bridge_RetichatBridge_nativeRfedNewIdentity(

@@ -10,47 +10,45 @@ import kotlinx.coroutines.launch
 import java.security.MessageDigest
 
 /**
- * Registers this device's FCM registration token with the FCM bridge's
- * canonical `fcm.register` destination. Mirrors the iOS [ApnsTokenRegistrar]
- * naming convention: wake packets land on `fcm.relay`, token upserts go to
- * `fcm.register`, and explicit removals target `fcm.unregister`.
+ * Registers this device's FCM token with the push bridge in the form of
+ * RFed-spec-next RFed.md §6.4: `/register [token, env]` at the bridge's
+ * `rfed.push`, on a link identified with the alias ([RfedNotifyRegistrar]),
+ * answered `[true]`. The bridge knows the device only by the alias's wake
+ * address, never by its Device Address.
  *
- * Protocol payload (msgpack Map sent as APP_LINK DATA):
- *   payload = msgpack fixmap-2 {
- *     "subscriber_hash": bin8(16),
- *     "fcm_token":       str(N)
- *   }
+ * Before the first registration in the new form the token is removed in
+ * today's form (§11.4): one packet of `{"subscriber_hash": Device Address}` to
+ * the bridge's old removal address, `fcm.unregister`, with Reticulum's proof
+ * asked for. The new form waits for that proof. A removal that is not proved
+ * is written in the log and sent once more at the next start, never on a
+ * timer, never twice in one run, and never a third time (James, 2026-11-24:
+ * "Yes, at next start"; RFed.md item 23, "the one re-send decided for that
+ * send"). The iOS app has the same (ApnsTokenRegistrar.swift).
  *
- * The `fcm.register` destination hash is loaded from `PushBridgeConfig.json`
- * when available. Without it, FCM bridge registration is disabled.
- *
- * Server-side, the FCM bridge keys subscribers by `subscriber_hash`
- * (= our lxmf.delivery dest hash) and drops a wakeup HTTP-v1 push at the
- * stored token whenever a new blob arrives for that subscriber.
+ * The bridge's address comes from `PushBridgeConfig.json`
+ * (`PushBridgeAddress`); without it, push registration is off.
  */
 object FcmTokenRegistrar {
 
     private const val TAG = "FcmRegistrar"
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val lock = Any()
 
-    /** One per `fcm.register` destination (it changes with the bridge config). */
-    private val registrations = HashMap<String, HeldLinkRegistrations>()
+    /** What this process registered (token tag, bridge), and whether a step is under way. */
+    @Volatile private var registered: String? = null
+    private var inFlight = false
+    private var askedAgain: ByteArray? = null
+    /** The old-form removal went in this process: it goes at most once a run. */
+    @Volatile private var removalSentThisRun = false
 
     /**
-     * Owe the bridge this device's token: it is sent on a held link to
-     * `fcm.register` once that link is established, with its delivery proof,
-     * and owed until then (see [HeldLinkRegistrations]). A token already
-     * registered in this process is not sent again.
+     * Call after the stack starts (and the identity is known), and whenever
+     * the FCM token changes. [subscriberHash] is the Device Address, which
+     * only the old-form removal names.
      */
     suspend fun registerIfNeeded(context: Context, subscriberHash: ByteArray) {
         if (subscriberHash.size != 16) {
             Log.w(TAG, "registerIfNeeded: bad subscriberHash length ${subscriberHash.size}")
-            return
-        }
-        val rfedNodeHex = UserPreferences.getEffectiveRfedNodeIdentityHash(context)
-        if (rfedNodeHex.length != 32) {
-            Log.d(TAG, "No RFed node configured — skipping FCM registration")
             return
         }
         val token = UserPreferences.getFcmDeviceToken(context)
@@ -58,62 +56,109 @@ object FcmTokenRegistrar {
             Log.d(TAG, "No FCM token yet — skipping registration")
             return
         }
-        val fcmRegisterDestHex = FcmBridgeHashes.registrationHex(context) ?: run {
-            Log.i(TAG, "PushBridgeConfig.json missing or invalid — skipping FCM registration")
+        val bridge = FcmBridgeHashes.pushBridge(context) ?: run {
+            Log.i(TAG, "PushBridgeConfig.json has no PushBridgeAddress — no push registration")
             return
         }
-        val destHash = hexToBytes(fcmRegisterDestHex) ?: return
-
-        val payload = encodeMsgpackRegistration(subscriberHash, token)
+        val alias = RfedNotifyRegistrar.aliasHandle
+        if (alias == 0L) {
+            Log.i(TAG, "no alias this run — no push registration")
+            return
+        }
         // The token itself stays out of the key, which is logged.
         val tokenTag = MessageDigest.getInstance("SHA-256").digest(token.toByteArray())
             .copyOfRange(0, 4).joinToString("") { "%02x".format(it) }
-        val key = "token ${subscriberHash.toHex().take(8)}/$tokenTag"
-        val registration = synchronized(registrations) {
-            registrations.getOrPut(fcmRegisterDestHex) {
-                HeldLinkRegistrations(destHash, "fcm", "register", scope)
+        val key = "$tokenTag/${bridge.toHex().take(8)}"
+        val removed = UserPreferences.isRfedOldTokenRemoved(context)
+        val go = synchronized(lock) {
+            when {
+                registered == key -> false
+                inFlight -> { askedAgain = subscriberHash; false }
+                // §11.4: the removal goes at a start, and once more at the next
+                // start when it was not proved; never again and never twice in
+                // one run (item 23: "the one re-send decided for that send").
+                !removed && removalSentThisRun -> false
+                else -> { inFlight = true; true }
             }
         }
-        registration.owe(key, payload)
-    }
-
-    // ── msgpack hand-rolled encoder ────────────────────────────────────
-
-    private fun encodeMsgpackRegistration(subscriberHash: ByteArray, token: String): ByteArray {
-        val out = ArrayList<Byte>(64 + token.length)
-        out.add(0x82.toByte())                       // fixmap-2
-
-        val k1 = "subscriber_hash".toByteArray()
-        out.add((0xa0 or k1.size).toByte())          // fixstr
-        out.addAll(k1.toList())
-        out.add(0xc4.toByte())                       // bin8
-        out.add(subscriberHash.size.toByte())
-        out.addAll(subscriberHash.toList())
-
-        val k2 = "fcm_token".toByteArray()
-        out.add((0xa0 or k2.size).toByte())
-        out.addAll(k2.toList())
-        val tokBytes = token.toByteArray()
-        when {
-            tokBytes.size <= 0xFF -> {               // str8
-                out.add(0xd9.toByte()); out.add(tokBytes.size.toByte())
+        if (!go) return
+        if (!removed) {
+            if (UserPreferences.getRfedOldTokenRemovalSends(context) >= 2) {
+                synchronized(lock) { inFlight = false }
+                Log.w(TAG, "the token's old-form removal went at two starts and was not proved: it is not sent again, and the token is not registered in the new form")
+                return
             }
-            tokBytes.size <= 0xFFFF -> {             // str16
-                out.add(0xda.toByte())
-                out.add(((tokBytes.size shr 8) and 0xff).toByte())
-                out.add((tokBytes.size and 0xff).toByte())
+            // §11.4: today's removal first, proved by the bridge.
+            val went = RfedProtocol.oldTokenRemoval(bridge, apple = false, device = subscriberHash) { proved ->
+                synchronized(lock) { inFlight = false }
+                if (proved) {
+                    UserPreferences.setRfedOldTokenRemoved(context, true)
+                    Log.i(TAG, "the bridge proved the token's old-form removal: registering it in the new form")
+                    scope.launch { registerIfNeeded(context, subscriberHash) }
+                } else {
+                    val again = UserPreferences.getRfedOldTokenRemovalSends(context) < 2
+                    Log.w(TAG, "the token's old-form removal was not proved: ${if (again) "it goes once more at the next start" else "it is not sent again"}, and the new form waits for its proof")
+                    takeAskedAgain(context)
+                }
             }
-            else -> {                                // str32
-                out.add(0xdb.toByte())
-                out.add(((tokBytes.size shr 24) and 0xff).toByte())
-                out.add(((tokBytes.size shr 16) and 0xff).toByte())
-                out.add(((tokBytes.size shr 8) and 0xff).toByte())
-                out.add((tokBytes.size and 0xff).toByte())
+            if (went) {
+                removalSentThisRun = true
+                val sends = UserPreferences.getRfedOldTokenRemovalSends(context) + 1
+                UserPreferences.setRfedOldTokenRemovalSends(context, sends)
+                Log.i(TAG, "the token's old-form removal sent (start $sends of at most 2)")
+            } else {
+                synchronized(lock) { inFlight = false }
+                Log.w(TAG, "the token's old-form removal could not be sent yet (${RetichatBridge.lastError()}): it goes once the bridge is heard")
+                waitForBridge(context, bridge, subscriberHash)
             }
+            return
         }
-        out.addAll(tokBytes.toList())
-        return out.toByteArray()
+        val went = RfedProtocol.bridgeToken(bridge, alias, token, null) { reply ->
+            synchronized(lock) { inFlight = false }
+            if (reply.optBoolean("ok")) {
+                registered = key
+                Log.i(TAG, "the bridge holds the token ($key)")
+                RfedNotifyRegistrar.tokenRegistered(context, bridge)
+            } else {
+                Log.w(TAG, "the bridge did not take the token: ${reply.optString("reason", "no answer")}; the next start sends it")
+            }
+            takeAskedAgain(context)
+        }
+        if (!went) {
+            synchronized(lock) { inFlight = false }
+            Log.w(TAG, "the token could not be sent to the bridge yet (${RetichatBridge.lastError()}): it goes once the bridge is heard")
+            waitForBridge(context, bridge, subscriberHash)
+        }
     }
+
+    private fun takeAskedAgain(context: Context) {
+        val again = synchronized(lock) { askedAgain.also { askedAgain = null } } ?: return
+        scope.launch { registerIfNeeded(context, again) }
+    }
+
+    /**
+     * The bridge's path or key is not known yet: once both are (an event of
+     * ConnectionStateManager's essential paths, whose list has the bridge's
+     * rfed.push), this asks again. Not a retry: nothing went.
+     */
+    private fun waitForBridge(context: Context, bridge: ByteArray, subscriberHash: ByteArray) {
+        scope.launch {
+            ConnectionStateManager.setEssentialDestinationReadyHandler(bridge) {
+                scope.launch {
+                    ConnectionStateManager.setEssentialDestinationReadyHandler(bridge, null)
+                    registerIfNeeded(context, subscriberHash)
+                }
+            }
+            RetichatBridge.transportRequestPath(bridge)
+        }
+    }
+
+    /** The stack stopped: the next one registers again. */
+    fun onStackStopped() {
+        synchronized(lock) { registered = null; inFlight = false; askedAgain = null }
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + logEscapedExceptions(TAG))
 
     // ── helpers (also reused by RfedNotifyRegistrar / RfedChannelClient) ──
 
