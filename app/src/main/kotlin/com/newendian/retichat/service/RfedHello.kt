@@ -2,6 +2,7 @@ package com.newendian.retichat.service
 
 import android.util.Log
 import com.newendian.retichat.RetichatApp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -58,17 +59,36 @@ object RfedHello {
         }
         scope.launch {
             var next: JSONObject? = answer
-            while (next != null) {
-                val hello = next
-                RfedLink.holding(node) { run(app, node, hello) }
-                next = synchronized(lock) {
-                    val more = waiting.remove(node)
-                    if (more == null) running.remove(node)
-                    more
+            var finished = false
+            try {
+                while (next != null) {
+                    val hello = next
+                    try {
+                        RfedLink.holding(node) { run(app, node, hello) }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        // Said, and the node is not left marked as running: a
+                        // run that died there would park every later hello and
+                        // hold every collection (a JNI error, as on 10-19, is
+                        // an Error). The next hello brings the node in step.
+                        Log.e(TAG, "${node.take(8)}: the hello's run ended on an error, the rest of it not done: $e", e)
+                    }
+                    next = synchronized(lock) {
+                        val more = waiting.remove(node)
+                        if (more == null) running.remove(node)
+                        more
+                    }
                 }
+                finished = true
+            } finally {
+                if (!finished) synchronized(lock) {
+                    running.remove(node)
+                    waiting.remove(node)
+                }
+                val ended = synchronized(lock) { runEnded.remove(node).orEmpty() }
+                ended.forEach { it.complete(Unit) }
             }
-            val ended = synchronized(lock) { runEnded.remove(node).orEmpty() }
-            ended.forEach { it.complete(Unit) }
         }
     }
 
