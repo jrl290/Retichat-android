@@ -64,6 +64,9 @@ object RfedLink {
     /** Each node's answer to the last hello it accepted (§3.2). */
     private val hellos = java.util.concurrent.ConcurrentHashMap<String, JSONObject>()
 
+    /** Whether this stack's connection to the home node has been judged (§6.5): at each start, by the round trip of its first link there. */
+    private val connectionJudged = java.util.concurrent.atomic.AtomicBoolean(false)
+
     /** The nodes found in this process to announce an old version (§11.1). */
     private val oldNodes = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
@@ -265,12 +268,32 @@ object RfedLink {
         synchronized(setUp) { setUp.clear() }
         synchronized(statusListeners) { statusListeners.clear() }
         hellos.clear()
+        connectionJudged.set(false)
     }
 
     /** A fresh link is ACTIVE (its hello accepted): the carrier, and the posts that waited for a link. */
     private fun onActive(app: RetichatApp, node: String) {
+        judgeConnection(app, node)
         RfedPropagationCarrier.sync(app, node)
         app.rfedChannelClient.onRfedLinkActive()
+    }
+
+    /**
+     * §6.5: the first link of this start to the home node says whether the
+     * connection is a low data rate one, by the round trip Reticulum measured
+     * as it came up (app-links' route speed, over 1 s slow). Then the device
+     * hosts its wake address, as with a mesh radio, and its relay with no
+     * bridge goes to the node. The 1 s only sorts: nothing waits on it. The
+     * iOS app has the same (RfedLink.swift).
+     */
+    private fun judgeConnection(app: RetichatApp, node: String) {
+        if (node != normal(UserPreferences.getEffectiveRfedNodeIdentityHash(app))) return
+        val dest = destHash(node) ?: return
+        if (!connectionJudged.compareAndSet(false, true)) return
+        val slow = RetichatBridge.appLinkRouteSpeed(dest) == RetichatBridge.RouteSpeed.SLOW
+        Log.i(TAG, "${node.take(8)}: " +
+            if (slow) "a low data rate connection (round trip over 1 s): this device hosts its wake address" else "a fast connection")
+        if (slow) StackRuntime.hostWake(app)
     }
 
     /** The node's answer to the hello on a new link (§3.2). One not accepted closed the link (app-links). */

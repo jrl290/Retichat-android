@@ -587,6 +587,11 @@ object StackRuntime {
             rtnodeSwitchOn = UserPreferences.isRtnodeBluetoothEnabled(app),
         )
         if (!wanted) return
+        hostWake(app)
+    }
+
+    /** Host this device's wake address (§6.5): with a mesh radio set up, or on a low data rate connection (RfedLink). */
+    fun hostWake(app: RetichatApp) {
         RfedNotifyRegistrar.hostWake(app) { opened -> onMeshWake(app, opened) }
     }
 
