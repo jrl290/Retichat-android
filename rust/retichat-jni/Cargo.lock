@@ -41,6 +41,7 @@ dependencies = [
  "once_cell",
  "reticulum_rust",
  "rmpv",
+ "serde_json",
  "sha2 0.10.9",
 ]
 
