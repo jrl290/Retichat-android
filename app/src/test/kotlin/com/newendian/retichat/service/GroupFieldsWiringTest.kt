@@ -18,7 +18,9 @@ class GroupFieldsWiringTest {
     private val sources: Map<String, String> = main.walkTopDown()
         .filter { it.isFile && it.extension == "kt" }
         .associate { it.relativeTo(main).path to it.readText() }
-    private val jni = File("../rust/retichat-jni/src/lib.rs").readText()
+    // lib.rs and its modules: RFed's standard has its exports in rfed.rs (retichat-jni, 2026-11-24).
+    private val jni = File("../rust/retichat-jni/src").listFiles { f -> f.extension == "rs" }!!
+        .sortedBy { it.name }.joinToString("\n") { it.readText() }
     private val bridge = sources.getValue("bridge/RetichatBridge.kt")
 
     private fun sitesOf(pattern: Regex) = sources.filter { (_, text) -> pattern.containsMatchIn(text) }.keys

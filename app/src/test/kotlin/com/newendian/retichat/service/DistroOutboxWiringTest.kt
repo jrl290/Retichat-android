@@ -148,7 +148,7 @@ class DistroOutboxWiringTest {
         assertFalse(runtime.contains("selectPropagationNode"))
         // onLinkEstablished: the link callback's ACTIVE event, the check at start, and the same
         // check when the propagation moves to the RFed node's rfed.link or back (linkChanged,
-        // RFed-spec/Link.md: with a node of protocol version 2), nothing else.
+        // RFed-spec-next RFed.md §8: once LXMF's terms at the node are heard), nothing else.
         assertEquals(3, Regex("onLinkEstablished\\(").findAll(runtime).count())
         // onLinkRecovered: the link callback's RECOVERED event (a STALE link that heard the node
         // again), nothing else: no clock, no poll of the link.

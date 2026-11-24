@@ -81,12 +81,18 @@ class ChannelPostHeldTest {
 
     @Test
     fun theHeldPostsGoOnEveryActiveEdgeOfTheirLinkAndAfterAPostRfedTook() {
-        // Every ACTIVE edge binds the link; the release goes first, launched, waiting for none of the binding.
-        val bind = link.substringAfter("private suspend fun bind(").substringBefore("    /**")
+        // Every ACTIVE edge (the node accepted the link's hello, RFed-spec-next RFed.md §3.1)
+        // releases them, launched, after the carrier; nothing is bound on the link any more.
+        val ensure = link.substringAfter("suspend fun ensure(").substringBefore("    /**")
         inOrder(
-            bind,
+            ensure,
+            "if (status != RetichatBridge.AppLinkStatus.ACTIVE) return@setAppLinkStatusHandler",
+            "scope.launch { onActive(app, node) }",
+        )
+        inOrder(
+            body(link, "onActive"),
+            "RfedPropagationCarrier.sync(app, node)",
             "app.rfedChannelClient.onRfedLinkActive()",
-            "bindPushes(app, node)",
         )
         assertTrue(body(client, "onRfedLinkActive").contains("scope.launch(Dispatchers.IO) { releaseQueuedPosts() }"))
         // After a post rfed took: launched, never inline. post() holds sendMutex and may run

@@ -7,7 +7,8 @@ import org.junit.Test
 import java.io.File
 
 /**
- * The Kotlin side of the JNI surface the distro outbox uses, against the Rust
+ * The Kotlin side of the JNI surface the distro outbox uses, and RFed's
+ * standard's (retichat-jni rfed.rs), against the Rust
  * crate and R8's rules (the .so is not loaded in a JVM test): a missing symbol
  * is an UnsatisfiedLinkError on the first call, and a callback whose method name
  * or signature drifted is a silent no-op on a Rust thread.
@@ -17,12 +18,16 @@ class PropagationJniContractTest {
     private val rust = File("../rust/retichat-jni/src/lib.rs").readText()
     private val rules = File("proguard-rules.pro").readText()
 
+    /** lib.rs and its modules: RFed's standard has its exports in rfed.rs (retichat-jni, 2026-11-24). */
+    private val crate = File("../rust/retichat-jni/src").listFiles { f -> f.extension == "rs" }!!
+        .sortedBy { it.name }.joinToString("\n") { it.readText() }
+
     @Test
     fun everyExternalFunctionHasItsRustSymbol() {
         val externals = Regex("external fun (native\\w+)\\(").findAll(bridge).map { it.groupValues[1] }.toSet()
         assertTrue(externals.size > 100)
         val symbols = Regex("fn Java_com_newendian_retichat_bridge_RetichatBridge_(native\\w+)\\(")
-            .findAll(rust).map { it.groupValues[1] }.toSet()
+            .findAll(crate).map { it.groupValues[1] }.toSet()
         assertEquals("natives with no Rust symbol", emptySet<String>(), externals - symbols)
         for (name in listOf(
             "nativeMessageSetDistroChannelSync", "nativeMessagePack", "nativePropagationBuildUpload",
@@ -61,6 +66,13 @@ class PropagationJniContractTest {
         // The interface's up-edge (James, 2026-10-06): the name, as a string.
         assertTrue(bridge.contains("fun onInterfaceOnline(name: String)"))
         assertTrue(rust.contains("\"onInterfaceOnline\", \"(Ljava/lang/String;)V\""))
+        // RFed's standard (rfed.rs), in place of the propagation carrier's callback: JSON as
+        // app-links' rfed_app gives it (the hello's answer, a wake, LXMF's terms heard), and one flag.
+        val rfed = File("../rust/retichat-jni/src/rfed.rs").readText()
+        assertTrue(bridge.contains("fun onJson(json: String)"))
+        assertTrue(rfed.contains("\"onJson\", \"(Ljava/lang/String;)V\""))
+        assertTrue(bridge.contains("fun onFlag(value: Boolean)"))
+        assertTrue(rfed.contains("\"onFlag\", \"(Z)V\""))
     }
 
     @Test
@@ -84,6 +96,11 @@ class PropagationJniContractTest {
             assertTrue(callback, rules.contains("-keep interface com.newendian.retichat.bridge.$callback { *; }"))
             assertTrue(callback, rules.contains("-keep class * implements com.newendian.retichat.bridge.$callback { *; }"))
             assertTrue(callback, Regex("@Keep\\s+interface $callback").containsMatchIn(bridge))
+        }
+        for (callback in listOf("RfedJsonCallback", "RfedFlagCallback")) {
+            assertTrue(callback, rules.contains("-keep interface com.newendian.retichat.bridge.$callback { *; }"))
+            assertTrue(callback, rules.contains("-keep class * implements com.newendian.retichat.bridge.$callback { *; }"))
+            assertTrue(callback, Regex("@Keep\\s+fun interface $callback").containsMatchIn(bridge))
         }
     }
 

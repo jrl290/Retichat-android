@@ -47,7 +47,9 @@ class ChannelEchoBeforeAnswerTest {
         assertInOrder(
             send,
             "postsAwaitingAnswer[canonicalId] = optimisticId",
-            "val answer = RfedLink.request(app, rfedNode, \"/channel/publish\", msgpackBin(finalPayload))",
+            // RFed-spec-next RFed.md §4.2: the request app-links made, answered [true] or [false, reason].
+            "val answer = RfedLink.request(app, rfedNode, \"/channel/publish\", finalPayload)",
+            "val (accepted, reason) = RfedProtocol.accepted(\"/channel/publish\", answer)",
             "if (refusal != null) {",
             // Still waiting: no echo, so the refusal stands.
             "if (postsAwaitingAnswer.remove(canonicalId) != null) {",

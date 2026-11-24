@@ -1,58 +1,70 @@
 package com.newendian.retichat.service
 
-import com.newendian.retichat.data.db.entity.ChannelEntity
-import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 
-/** rfed.link (RFed-spec/Link.md): the publish and pull answers, and how the link is set up and bound. */
+/**
+ * rfed.link (RFed-spec-next RFed.md §3): how the link is set up, says its
+ * hello and is bound; the requests and answers on it, both made and read by
+ * app-links (RfedProtocol); the node's pushes; and the link over a slow route.
+ */
 class RfedLinkTest {
 
     private fun src(path: String) = File("src/main/kotlin/com/newendian/retichat/$path").readText()
 
-    @Test
-    fun aPublishAnswerIsAcceptedOrGivesItsReason() {
-        // [true, nil]
-        assertNull(RfedChannelClient.publishRefusal(byteArrayOf(0x92.toByte(), 0xc3.toByte(), 0xc0.toByte())))
-        // [false, "stamp"]
-        val stamp = byteArrayOf(0x92.toByte(), 0xc2.toByte(), 0xa5.toByte()) + "stamp".toByteArray()
-        assertEquals("stamp", RfedChannelClient.publishRefusal(stamp))
-        // [false, str8 of 40 bytes]
-        val long = "x".repeat(40)
-        val str8 = byteArrayOf(0x92.toByte(), 0xc2.toByte(), 0xd9.toByte(), 40) + long.toByteArray()
-        assertEquals(long, RfedChannelClient.publishRefusal(str8))
-        // [false, nil], or a reason cut short
-        assertEquals("a refusal", RfedChannelClient.publishRefusal(byteArrayOf(0x92.toByte(), 0xc2.toByte(), 0xc0.toByte())))
-        assertEquals("a refusal", RfedChannelClient.publishRefusal(byteArrayOf(0x92.toByte(), 0xc2.toByte(), 0xa5.toByte(), 0x73)))
-        assertEquals("no answer", RfedChannelClient.publishRefusal(null))
-        assertEquals("an unreadable answer c3", RfedChannelClient.publishRefusal(byteArrayOf(0xc3.toByte())))
+    private fun ordered(text: String, needles: List<String>): Boolean {
+        var from = 0
+        for (needle in needles) {
+            val at = text.indexOf(needle, from)
+            if (at < 0) return false
+            from = at + needle.length
+        }
+        return true
     }
 
     @Test
-    fun aPublishSendsItsPayloadAsAMsgpackBin() {
+    fun aPublishIsTheRequestAppLinksMakesAndItsAnswerIsReadThere() {
         // A request's data is a msgpack value: Reticulum-rust hands a bin's
         // bytes to rfed and re-encodes anything else (link.rs). Until
         // 2026-10-18 the post went bare, so its bytes were read as msgpack and
         // rewritten: a channel hash starting 0x9a is a 10-element array, its
         // 0xd2 (int32) came back as 0xce (uint32), and rfed fanned the post
         // out to a channel nobody holds (staging, iOS, 2026-10-18 16:11).
-        val send = src("service/RfedChannelClient.kt")
-        assertTrue(send.contains("RfedLink.request(app, rfedNode, \"/channel/publish\", msgpackBin(finalPayload))"))
+        // Now app-links makes §4.2's [channel, post, stamp] from the parts
+        // (rfed_app::request, bytes as hex in the JSON) and reads the answer,
+        // [true] or [false, reason] (§3.3).
+        val send = src("service/RfedChannelClient.kt").substringAfter("private suspend fun trySend(").substringBefore("// ── Subscribe (server)")
+        assertTrue(ordered(send, listOf(
+            "val finalPayload = RfedProtocol.request(mapOf(",
+            "\"path\" to \"/channel/publish\", \"channel\" to channelPart.toHex(), \"post\" to postPart.toHex(),",
+            "\"stamp\" to (if (stamp.isEmpty()) null else stamp.toHex()),",
+            "RfedLink.request(app, rfedNode, \"/channel/publish\", finalPayload)",
+            "RfedProtocol.accepted(\"/channel/publish\", answer)",
+        )))
+        val protocol = src("service/RfedProtocol.kt")
+        assertTrue(protocol.contains("RetichatBridge.nativeRfedRequest(JSONObject(request.mapValues { (_, v) -> v ?: JSONObject.NULL }).toString())"))
+        assertTrue(protocol.contains("RetichatBridge.nativeRfedRead(path, answer)"))
     }
 
     @Test
-    fun theLinkIsSetUpBeforeItIsOpenedAndRebindsOnEveryActiveEdge() {
+    fun theLinkIsSetUpWithItsHelloBeforeItIsOpenedAndIsActiveOnceTheNodeAcceptsIt() {
         val link = src("service/RfedLink.kt")
         val ensure = link.substringAfter("suspend fun ensure(").substringBefore("    /**")
-        val setup = ensure.indexOf("RetichatBridge.appLinkSetOutboundSetup(")
-        assertTrue(setup >= 0 && setup < ensure.indexOf("ConnectionStateManager.primeAppLink(dest, \"rfed\", \"link\")"))
-        assertTrue(ensure.contains("listOf(PUSH_CHANNEL_DELIVERY, PUSH_DELIVERY, PUSH_LXMF, PUSH_NOTIFY)"))
-        assertTrue(ensure.contains("if (status != RetichatBridge.AppLinkStatus.ACTIVE) return@setAppLinkStatusHandler\n                scope.launch { bind(app, node) }"))
+        assertTrue(
+            "the push handlers and the hello (§3.1) are set up before the link is opened",
+            ordered(ensure, listOf(
+                "RetichatBridge.appLinkSetOutboundSetup(",
+                "listOf(PUSH_CHANNEL_DELIVERY, PUSH_LXMF),",
+                "RfedProtocol.setHello(dest, active = true, since = null)",
+                "ConnectionStateManager.primeAppLink(dest, \"rfed\", \"link\")",
+            )),
+        )
+        // app-links reports ACTIVE only once the node accepted the hello.
+        assertTrue(ensure.contains("if (status != RetichatBridge.AppLinkStatus.ACTIVE) return@setAppLinkStatusHandler\n                scope.launch { onActive(app, node) }"))
         // One held link for every RFed operation: the only rfed aspect kept open.
         val csm = src("service/ConnectionStateManager.kt")
         assertEquals(
@@ -96,83 +108,73 @@ class RfedLinkTest {
 
     @Test
     fun aPullRefusalIsNamed() {
-        // rfed answers an error as a msgpack integer (RFed-rust
-        // destinations.rs channel.pull, lxmf_propagation::encode_error): 0xF0
-        // is uint8 0xcc 0xf0. Until 10-19 it was logged as "malformed response (2 bytes)".
-        fun refusal(vararg b: Int) = RfedLink.pullRefusal(ByteArray(b.size) { b[it].toByte() })
-        assertEquals("link not identified (0xF0)", refusal(0xcc, 0xf0))
-        assertEquals("no access (0xF1)", refusal(0xcc, 0xf1))
-        assertEquals("invalid key (0xF3)", refusal(0xcc, 0xf3))
-        assertEquals("invalid request data (0xF4)", refusal(0xcc, 0xf4))
-        assertEquals("invalid stamp (0xF5)", refusal(0xcc, 0xf5))
-        assertEquals("throttled (0xF6)", refusal(0xcc, 0xf6))
-        assertEquals("not found (0xFD)", refusal(0xcc, 0xfd))
-        assertEquals("timed out (0xFE)", refusal(0xcc, 0xfe))
-        assertEquals("an unknown error (0xE0)", refusal(0xcc, 0xe0))
-        assertEquals("an unknown error (0x05)", refusal(0x05))
-        // A page ([[], false]) and anything else is not a refusal.
-        assertNull(refusal(0x92, 0x90, 0xc2))
-        assertNull(refusal(0xcc))
-        assertNull(refusal())
-
+        // RFed-spec-next RFed.md §3.3, §3.5: a refusal is [false, reason] and
+        // a page [true, [item...], more]; app-links reads both (rfed_app::read,
+        // through RfedProtocol.page and .accepted). Until 10-19 a refusal was
+        // logged as "malformed response (2 bytes)".
         val pull = src("service/RfedChannelClient.kt").substringAfter("suspend fun pullDeferred(").substringBefore("    // ──")
-        val named = pull.indexOf("RfedLink.pullRefusal(resp)")
-        assertTrue(named >= 0 && named < pull.indexOf("decodePullResponse(resp)"))
-        assertTrue(pull.contains("\"PULL: rfed refused the pull: \$refusal\""))
+        assertTrue(ordered(pull, listOf(
+            "RfedProtocol.request(mapOf(\"path\" to \"/channel/pull\", \"channel\" to channelHashBytes.toHex()))",
+            "RfedLink.request(app, rfedNode, \"/channel/pull\", request)",
+            "RfedProtocol.page(\"/channel/pull\", resp) ?: run {",
+            "Log.w(TAG, \"PULL: \${RfedProtocol.accepted(\"/channel/pull\", resp).second ?: \"refused\"}\")",
+        )))
+        val protocol = src("service/RfedProtocol.kt")
+        val read = protocol.substringAfter("fun read(path: String, answer: ByteArray?): JSONObject {").substringBefore("    /**")
+        assertTrue("no answer is said as such", read.contains("JSONObject().put(\"ok\", false).put(\"reason\", \"no answer\")"))
+        val accepted = protocol.substringAfter("fun accepted(path: String, answer: ByteArray?): Pair<Boolean, String?> {").substringBefore("    /**")
+        assertTrue("a refusal gives the node's reason", accepted.contains("ok to if (ok || o.isNull(\"reason\")) null else o.optString(\"reason\")"))
+        val page = protocol.substringAfter("fun page(path: String, answer: ByteArray?): Pair<List<ByteArray>, Boolean>? {").substringBefore("    /**")
+        assertTrue("a page is its items and whether more wait", ordered(page, listOf(
+            "if (!o.optBoolean(\"ok\")) return null", "o.optJSONArray(\"items\")", "o.optBoolean(\"more\")",
+        )))
     }
 
     @Test
     fun aDistroPullRefusalIsNamed() {
-        // /distro/pull answers an unidentified link the same way (RFed-rust
-        // destinations.rs delivery pull): until 10-19 the pull ended on
+        // §5.4: /distro/pull answers a page of every Distro's messages, or a
+        // refusal, read by app-links: until 10-19 the pull ended on
         // "malformed response (2 bytes)".
         val pull = src("service/RfedDistroClient.kt").substringAfter("suspend fun pullOutcome(").substringBefore("    /**")
-        val named = pull.indexOf("RfedLink.pullRefusal(resp)")
-        assertTrue(named >= 0 && named < pull.indexOf("DistroCodec.decodePullResponse(resp)"))
-        assertTrue(pull.contains("\"rfed refused the pull: \$refusal\""))
+        assertTrue(ordered(pull, listOf(
+            "RfedProtocol.request(mapOf(\"path\" to \"/distro/pull\"))",
+            "RfedLink.request(app, node, \"/distro/pull\", request)",
+            "RfedProtocol.page(\"/distro/pull\", resp) ?: run {",
+            "unfinished = \"rfed refused the pull: \${RfedProtocol.accepted(\"/distro/pull\", resp).second ?: \"unreadable\"}\"",
+        )))
     }
 
     @Test
-    fun anActiveEdgePullsWhatTheNodeDeferred() {
+    fun aFreshLinksHelloPullsWhatTheNodeHoldsForTheChannels() {
         // 10-19: posts deferred while rfed.link was down came ~30 min late, on
-        // rfed's re-send. A fresh link now collects them itself, after binding
-        // the stream, for the channels on that node only.
-        val channels = listOf(
-            ChannelEntity(id = "aa", channelName = "a", rfedNodeIdentityHashHex = "Node1"),
-            ChannelEntity(id = "AA", channelName = "a again", rfedNodeIdentityHashHex = "node1"),
-            ChannelEntity(id = "bb", channelName = "b", rfedNodeIdentityHashHex = "node1"),
-            ChannelEntity(id = "cc", channelName = "c", rfedNodeIdentityHashHex = "node2"),
-        )
-        assertEquals(listOf("aa", "bb"), RfedChannelClient.channelsOnNode(channels, "node1").map { it.id })
-        assertEquals(listOf("cc"), RfedChannelClient.channelsOnNode(channels, "NODE2").map { it.id })
-
-        val link = src("service/RfedLink.kt")
-        val bind = link.substringAfter("private suspend fun bind(").substringBefore("    /**")
-        val stream = bind.indexOf("bindPushes(app, node)")
-        val pull = bind.indexOf("app.rfedChannelClient.pullDeferredForNode(node)")
-        assertTrue(stream >= 0 && pull > stream)
-        // The propagation stream (and its distro pull) before the channel
-        // stream (James, 2026-11-05: "distro and propagation should be first").
-        val pushes = link.substringAfter("private suspend fun bindPushes(").substringBefore("    /**")
-        val propagation = pushes.indexOf("PropagationStream.onLinkActive(app, node)")
-        assertTrue(propagation >= 0 && propagation < pushes.indexOf("app.rfedChannelClient.sendChannelStreamConfigForNode(node)"))
+        // rfed's re-send. Now the hello on each new link lists the channels with
+        // posts waiting (§3.2), and its run pulls them after the Distro and LXMF
+        // (James, 2026-11-05: "distro and propagation should be first"), each
+        // channel's pages in that one run.
+        val hello = src("service/RfedHello.kt")
+        val run = hello.substringAfter("private suspend fun run(").substringBefore("    /**")
+        assertTrue(ordered(run, listOf(
+            "RfedDistroClient.pull(app)", "PropagationSync.runOnce(app)", "for (channel in now.pullChannels) {", "app.rfedChannelClient.pullListed(channel)",
+        )))
+        assertTrue(hello.contains("RfedLink.holding(node) { run(app, node, hello) }"))
+        val client = src("service/RfedChannelClient.kt")
+        val listed = client.substringAfter("suspend fun pullListed(channelHex: String) {").substringBefore("    /**")
+        assertTrue(ordered(listed, listOf("channelDao.findById(channelHex.lowercase()) ?: return", "pullPages(listOf(channel), \"the hello listed\")")))
+        val pages = client.substringAfter("private suspend fun pullPages(").substringBefore("    // ──")
+        assertTrue("a channel already pulling is left to that pull", pages.contains("if (pullStateKey(channel) in _pullInFlight.value) continue"))
+        assertTrue(pages.contains("} while (more && n > 0 && pages < ACTIVE_EDGE_PULL_PAGES)"))
     }
 
     @Test
     fun overASlowRouteTheLinkOpensForRequestsOnly() {
         // James, 2026-11-05: "for LoRa/Slow connections we can't maintain a
         // link to RFed". Measured slow, with this device's own wake address
-        // hosted, RFed wakes the device instead of pushing: no push binding,
-        // nothing opens the link to be pushed to, and it closes once no
-        // request waits its turn.
+        // hosted, RFed wakes the device instead of pushing: nothing opens the
+        // link to be pushed to, and it closes once no request waits its turn.
         val link = src("service/RfedLink.kt")
         val holds = link.substringAfter("fun holdsNoLink(").substringBefore("    /**")
         assertTrue(holds.contains("RetichatBridge.appLinkRouteSpeed(dest) == RetichatBridge.RouteSpeed.SLOW"))
-        assertTrue(holds.contains("StackRuntime.meshRelayHex != null"))
-        val bind = link.substringAfter("private suspend fun bind(").substringBefore("    /**")
-        val slow = bind.indexOf("if (holdsNoLink(node)) {")
-        assertTrue(slow >= 0 && slow < bind.indexOf("RfedCollect.request(app, \"rfed.link opened\", linkOpened = true)"))
-        assertTrue(bind.indexOf("return") < bind.indexOf("bindPushes(app, node)"))
+        assertTrue(holds.contains("RfedNotifyRegistrar.hostsMeshRelay"))
         val request = link.substringAfter("suspend fun request(").substringBefore("    /**")
         assertTrue(request.indexOf("closeIfIdle(nodeHex, dest)") > request.indexOf("ConnectionStateManager.appLinkSend("))
         val close = link.substringAfter("private fun closeIfIdle(").substringBefore("    /**")
@@ -180,19 +182,15 @@ class RfedLinkTest {
         assertTrue(close.contains("ConnectionStateManager.closeAppLink(dest)"))
 
         // Staging, 2026-11-05: closed after each request, a run of channel
-        // pulls opened a link per pull over LoRa. A run holds it to its end.
-        assertTrue(close.contains("runs.containsKey(nodeHex.lowercase())"))
+        // pulls opened a link per pull over LoRa. A run holds it to its end:
+        // a hello's run, a release of queued posts, a Distro pull.
+        assertTrue(close.contains("runs.containsKey(normal(nodeHex))"))
         val holding = link.substringAfter("suspend fun <T> holding(nodeHexes: Collection<String>").substringBefore("    suspend fun")
         assertTrue(holding.substringAfter("} finally {").contains("closeIfIdle(node, it)"))
+        assertTrue(src("service/RfedHello.kt").contains("RfedLink.holding(node) { run(app, node, hello) }"))
         val client = src("service/RfedChannelClient.kt")
-        assertTrue(client.contains("RfedLink.holding(nodeIdentityHashHex) { pullPages(channels, \"on rfed.link ACTIVE\") }"))
-        assertTrue(client.contains("RfedLink.holding(channels.map { it.rfedNodeIdentityHashHex }) { pullPages(channels, \"with push on\") }"))
-        assertTrue(client.contains("RfedLink.holding(channels.map { it.rfedNodeIdentityHashHex }) { for (channel in channels) {"))
         assertTrue(client.contains("RfedLink.holding(channelDao.activeChannels().map { it.rfedNodeIdentityHashHex }) { for (row in rows) {"))
         assertTrue(src("service/RfedDistroClient.kt").contains("RfedLink.holding(node) { DistroPullRounds.drain("))
-        val held = src("service/HeldLinkRegistrations.kt")
-        assertTrue(held.contains("ops.inOneRun { for ((key, payload) in owed.entries.toList()) {"))
-        assertTrue(held.contains("override suspend fun inOneRun(block: suspend () -> Unit) = RfedLink.holding(nodeHex, block)"))
 
         // A request is counted from before its turn until it ends.
         val csm = src("service/ConnectionStateManager.kt")
@@ -201,12 +199,11 @@ class RfedLinkTest {
         assertTrue(counted >= 0 && counted < send.indexOf("slowRouteTurns.getOrPut(key)"))
         assertTrue(send.substringAfter("} finally {").contains("slowRouteWaiting.computeIfPresent(key)"))
 
-        // The stream opens don't open the link on such a route.
+        // Neither the home node's link nor a channel's node's is opened just to be pushed to.
         val stream = src("service/PropagationStream.kt").substringAfter("suspend fun start(").substringBefore("    /**")
         assertTrue(stream.indexOf("if (RfedLink.holdsNoLink(nodeHex)) return") in 0 until stream.indexOf("RfedLink.ensure("))
-        val channels = src("service/RfedChannelClient.kt")
-        val reconfigure = channels.substringBefore("val streamDest = RfedLink.ensure(app, nodeIdentityHashHex)").takeLast(400)
-        assertTrue(reconfigure.contains("if (RfedLink.holdsNoLink(nodeIdentityHashHex)) {"))
+        val reconfigure = client.substringAfter("private suspend fun reconfigureChannelStreams()").substringBefore("    // ──")
+        assertTrue(reconfigure.indexOf("if (RfedLink.holdsNoLink(node)) continue") in 0 until reconfigure.indexOf("RfedLink.ensure(app, node)"))
 
         // The casual poll waits six hours there; wakes sync at once.
         val app = File("src/main/kotlin/com/newendian/retichat/RetichatApp.kt").readText()
@@ -216,18 +213,24 @@ class RfedLinkTest {
     }
 
     @Test
-    fun aCollectionPullsTheDistroQueueThenPropagationThenTheChannelsWithPushOn() {
+    fun aCollectionSaysTheHelloAndItsRunPullsTheDistroQueueThenLxmfThenTheChannels() {
         // James, 2026-11-05: "if a Channel is registered as a notify, it
-        // should be pulled", and "distro and propagation should be first".
+        // should be pulled", and "distro and propagation should be first". A
+        // collection says the hello on the home node's link, again or on a link
+        // opened for it (§3.2), and ends with its run; over a slow route the
+        // run pulls only the channels with push on.
         val collect = src("service/RfedCollect.kt").substringAfter("private suspend fun collect(")
-        val held = collect.indexOf("RfedLink.holding(node) {")
-        val distro = collect.indexOf("RfedDistroClient.pull(app)")
-        val sync = collect.indexOf("PropagationSync.runOnce(app)")
-        val channels = collect.indexOf("app.rfedChannelClient.pullPushChannels()")
-        assertTrue("one run, distro, propagation, channels", held in 0 until distro && distro < sync && sync < channels)
-        val push = src("service/RfedChannelClient.kt").substringAfter("internal suspend fun pullPushChannels()").substringBefore("    /**")
-        assertTrue(push.contains("UserPreferences.getChannelPushEnabled(appContext)"))
-        assertTrue(push.contains(".filter { it.id.lowercase() in push }"))
+        assertTrue(ordered(collect, listOf("val node = UserPreferences.getEffectiveRfedNodeIdentityHash(app)", "RfedHello.collect(app, node)")))
+        val hello = src("service/RfedHello.kt")
+        val run = hello.substringAfter("private suspend fun run(").substringBefore("    /**")
+        val distro = run.indexOf("RfedDistroClient.pull(app)")
+        val sync = run.indexOf("PropagationSync.runOnce(app)")
+        val channels = run.indexOf("app.rfedChannelClient.pullListed(channel)")
+        assertTrue("distro, propagation, channels", distro in 0 until sync && sync < channels)
+        assertTrue(run.contains("if (slow && !UserPreferences.isChannelPushEnabled(app, channel)) continue"))
+        val waits = hello.substringAfter("suspend fun collect(app: RetichatApp, nodeHex: String) {").substringBefore("    private fun done(")
+        assertTrue("it ends with the run, or when the link closes first", waits.contains("ended.await()") &&
+            waits.contains("if (status != com.newendian.retichat.bridge.RetichatBridge.AppLinkStatus.NONE) return@setStatusListener"))
     }
 
     @Test
@@ -251,49 +254,87 @@ class RfedLinkTest {
         assertTrue(turns.ask(linkOpened = false))
     }
 
-    // ── The 2026-11-13 revision (RFed-spec/Link.md) ─────────────────────
+    // ── RFed's standard, version 3 (RFed-spec-next RFed.md) ─────────────
 
     @Test
-    fun theChannelBindSaysItHandlesChannelDeliveryOnlyToAVersion2Node() {
-        val signed = byteArrayOf(0x93.toByte(), 0xc4.toByte(), 1, 0x41, 0xc4.toByte(), 1, 0x42, 0xc4.toByte(), 1, 0x43)
-        // An older node, or one not yet heard: three elements, as before.
-        assertArrayEquals(signed, RfedChannelClient.channelStreamBind(signed, 0))
-        assertArrayEquals(signed, RfedChannelClient.channelStreamBind(signed, 1))
-        // Version 2: [value, pubkey, signature, 2], the signature untouched.
-        val four = byteArrayOf(0x94.toByte()) + signed.copyOfRange(1, signed.size) + byteArrayOf(0x02)
-        assertArrayEquals(four, RfedChannelClient.channelStreamBind(signed, 2))
-        assertArrayEquals(four, RfedChannelClient.channelStreamBind(signed, 3))
+    fun onlyANodeThatAnnouncesVersion3IsUsed() {
+        // §11.1. A node that announces an old version is not linked to; the
+        // node chosen in Settings gives way to the default, the user is told,
+        // and the stack starts again on it (James, 2026-11-24: "Use the
+        // default"); a channel on another old node moves to this device's node.
+        val link = src("service/RfedLink.kt")
+        assertTrue(link.substringAfter("fun announcesOldVersion(").substringBefore("    /**").contains("return node.heard && !node.usable"))
+        val ensure = link.substringAfter("suspend fun ensure(").substringBefore("    /**")
+        assertTrue(ordered(ensure, listOf("if (announcesOldVersion(node)) {", "oldVersion(app, node)", "return null", "RetichatBridge.appLinkSetOutboundSetup(")))
+        val old = link.substringAfter("private suspend fun oldVersion(").substringBefore("    /**")
+        assertTrue(ordered(old, listOf(
+            "if (!oldNodes.add(node)) return",
+            "if (chosen == node && node != UserPreferences.DEFAULT_RFED_NODE_IDENTITY_HASH) {",
+            "UserPreferences.setRfedNodeIdentityHash(app, \"\")",
+            "Toast.makeText(",
+            "scope.launch { StackRuntime.restart(app) }",
+            "return",
+            "app.rfedChannelClient.moveChannels(offOldNode = node)",
+        )))
+        assertTrue(
+            "a hello such a node did not accept says so too",
+            link.substringAfter("private suspend fun helloAnswered(").substringBefore("    /**").contains("if (announcesOldVersion(node)) oldVersion(app, node)"),
+        )
     }
 
     @Test
-    fun bothChannelPushNamesReachTheChannelClient() {
+    fun theNodesTwoPushesReachTheirTakers() {
+        // §3.4: the node pushes /channel/delivery [channel, post] and
+        // /lxmf/delivery bin; today's /delivery and /notify pushes are gone.
         assertEquals("/channel/delivery", RfedLink.PUSH_CHANNEL_DELIVERY)
-        assertEquals("/delivery", RfedLink.PUSH_DELIVERY)
+        assertEquals("/lxmf/delivery", RfedLink.PUSH_LXMF)
         val link = src("service/RfedLink.kt")
         assertTrue(
-            "set up before the link exists, with both names",
-            link.contains("listOf(PUSH_CHANNEL_DELIVERY, PUSH_DELIVERY, PUSH_LXMF, PUSH_NOTIFY)"),
+            "set up before the link exists, with the two names",
+            link.substringAfter("suspend fun ensure(").contains("listOf(PUSH_CHANNEL_DELIVERY, PUSH_LXMF),"),
         )
-        assertTrue(link.contains("PUSH_CHANNEL_DELIVERY, PUSH_DELIVERY -> runBlocking(Dispatchers.IO) { app.rfedChannelClient.dispatchInboundBlob(data) }"))
+        val push = link.substringAfter("private fun onPush(")
+        assertTrue(
+            "a post is read by app-links and handed on as channel then post; one not [channel, post] is refused",
+            ordered(push, listOf(
+                "PUSH_CHANNEL_DELIVERY -> {", "RfedProtocol.readPush(path, data)",
+                "if (channel == null || channel.size != 16 || post == null) {", "false",
+                "app.rfedChannelClient.dispatchInboundBlob(channel + post)",
+            )),
+        )
+        assertTrue("LXMF goes to the propagation stream's taker", push.contains("PUSH_LXMF -> runBlocking(Dispatchers.IO) { PropagationStream.onLinkPush(app, data) }"))
+        assertTrue("any other path is refused", push.contains("else -> false"))
     }
 
     @Test
-    fun withAVersion2NodeTheSyncGoesOnRfedLinkHeldForTheWholeSync() {
+    fun lxmfPropagationGoesOnRfedLinkAtWhatLxmfAsksLessItsFlexibility() {
+        // §8: the router's upload and get go as requests on the held link, so
+        // no link to the node's lxmf.propagation is held; the sync holds the
+        // link for its whole run.
         val sync = src("service/PropagationSync.kt")
         assertTrue(sync.contains("RfedPropagationCarrier.sync(app, rfedNode)?.contentEquals(nodeHash) == true"))
-        assertTrue("no lxmf.propagation link opened for it", sync.contains("if (requireFreshTransport && !viaRfedLink)"))
         assertTrue(sync.contains("RfedLink.holding(rfedNode) { requestAndFollow("))
         val link = src("service/RfedLink.kt")
-        val bind = link.substringAfter("private suspend fun bind(app: RetichatApp, node: String) {")
-        assertTrue("each ACTIVE edge decides again, first", bind.trimStart().startsWith("// The path response") &&
-            bind.indexOf("RfedPropagationCarrier.sync(app, node)") < bind.indexOf("app.rfedChannelClient.onRfedLinkActive()"))
+        assertTrue("a fresh setup sets it", link.substringAfter("if (setup == Setup.Fresh) {").trimStart().startsWith("RfedPropagationCarrier.sync(app, node)"))
+        assertTrue(
+            "each ACTIVE edge decides again, before the posts are released",
+            ordered(link.substringAfter("private fun onActive(").substringBefore("    /**"),
+                listOf("RfedPropagationCarrier.sync(app, node)", "app.rfedChannelClient.onRfedLinkActive()")),
+        )
         val carrier = src("service/RfedPropagationCarrier.kt")
-        assertTrue("every carrier request is answered once", carrier.contains("} finally {") &&
-            carrier.contains("RetichatBridge.propagationCarrierComplete(token, answer)"))
         assertTrue(
             "only the node this device propagates through decides, never a channel's node",
-            carrier.contains("if (node != UserPreferences.getEffectiveRfedNodeIdentityHash(app).lowercase()) return null"),
+            carrier.contains("if (node != RfedLink.normal(UserPreferences.getEffectiveRfedNodeIdentityHash(app))) return null"),
         )
+        // Stamped at what the node's lxmf.propagation announce asks less its
+        // flexibility; until that announce is heard none is set: its path is
+        // asked for, and its arrival sets it (nativeRfedOnPropagationHeard).
+        assertTrue(carrier.contains("val cost = known?.takeIf { !(it.heard && !it.usable) }?.lxmfAsks"))
+        assertTrue(carrier.contains("known?.propagation?.let { RetichatBridge.transportRequestPath(it) }"))
+        assertTrue(carrier.contains("RfedProtocol.setCarrier(router, if (cost != null) identity else null, maxOf(0, cost ?: 0))"))
+        assertTrue(carrier.contains("RfedProtocol.onPropagationHeard { node -> sync(app, node) }"))
+        // The carrier itself is app-links', on the held link (retichat-jni rfed.rs).
+        assertTrue(File("../rust/retichat-jni/src/rfed.rs").readText().contains("pub fn rfed_carrier(node_identity: &[u8], stamp_cost: u32) -> PropagationCarrier"))
         // A propagated send gives the router its node after the carrier is synced, so no
         // link to lxmf.propagation opens first (iPad, 2026-11-13: one did, at first contact).
         val select = src("data/repository/ChatRepository.kt").substringAfter("private fun selectPropagationNode(): ByteArray? {")
@@ -301,16 +342,30 @@ class RfedLinkTest {
     }
 
     @Test
-    fun withAVersion2NodeTheDistroOutboxUploadsOnRfedLink() {
+    fun theDistroOutboxUploadsOnRfedLinkADistroSyncAsItsOwnRequest() {
         val outbox = src("service/DistroOutboxRuntime.kt")
         // Its link events are rfed.link's, and its uploads requests on it.
         assertTrue(outbox.contains("val node = port?.linkDest() ?: return"))
         assertTrue(outbox.contains("rfedCarrier()?.let { rfed -> return uploadOnRfedLink(rfed, upload, sink) }"))
-        val upload = outbox.substringAfter("private fun uploadOnRfedLink(").substringBefore("/** RNS's link MDU")
+        val upload = outbox.substringAfter("private fun uploadOnRfedLink(").substringBefore("/** Whether [data]")
         assertTrue("only on an ACTIVE link", upload.contains("RetichatBridge.propagationLink(dest)?.takeIf { it.active }"))
-        assertTrue(upload.contains("RfedLink.request(app, rfed, \"/propagation/upload\", app.rfedChannelClient.msgpackBin(upload))"))
-        assertTrue("true is the proof", upload.contains("answer[0] == 0xc3.toByte()") && upload.contains("sink.proved()"))
+        // §5.5, §8: a Distro Sync message as /distro/sync, anything else as LXMF's upload.
+        assertTrue(ordered(upload, listOf(
+            "val path = if (sync) \"/distro/sync\" else \"/propagation/upload\"",
+            "val payload = if (sync) upload else app.rfedChannelClient.msgpackBin(upload)",
+            "RfedLink.request(app, rfed, path, payload)",
+            "val (ok, reason) = RfedProtocol.accepted(path, answer)",
+        )))
+        assertTrue("[true] is the proof", upload.contains("if (ok) {\n                    sink.proved()"))
         assertTrue("a loss keeps the link", upload.contains("sink.lost()") && !upload.contains("teardown"))
+        // §5.5: on the RFed node's link a sealed entry is a Distro Sync message,
+        // stamped at what LXMF asks there less its flexibility.
+        val build = outbox.substringAfter("override suspend fun build(entry: OwedEntry): ByteArray")
+        assertTrue(ordered(build, listOf(
+            "if (rfed != null && how is SyncProofGate.Build.Sealed && sealed != null) {",
+            "RfedProtocol.node(rfed)?.lxmfAsks",
+            "RfedProtocol.distroSync(sealed, maxOf(0, asks))",
+        )))
         // When the propagation's link changes, a link already up is its coming-up.
         assertTrue(src("service/RfedPropagationCarrier.kt").contains("DistroOutboxRuntime.linkChanged()"))
     }

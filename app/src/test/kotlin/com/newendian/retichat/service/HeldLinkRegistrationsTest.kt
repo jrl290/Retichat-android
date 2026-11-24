@@ -1,157 +1,103 @@
 package com.newendian.retichat.service
 
-import com.newendian.retichat.bridge.RetichatBridge.AppLinkStatus
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.yield
-import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 
 /**
- * FCM token and rfed.notify registrations (2026-09-26): sent only on an
- * established held link, never lost to an ACTIVE edge that came while a send
- * was running, and owed until proved.
+ * FCM token and rfed.notify registrations (2026-09-26): never lost to an
+ * ACTIVE edge that came while a send was running, and owed until proved.
+ *
+ * Since RFed's standard, version 3 (Android 18caf3b), neither goes on a held
+ * link of its own (HeldLinkRegistrations has no caller now): the relays at the
+ * home node are brought in step by the hello on each new link (RFed-spec-next
+ * RFed.md §3.2, §6.2), and the token goes to the push bridge's `rfed.push`,
+ * after its old-form removal is proved (§6.4, §11.4). Checked in the source,
+ * as the other contract tests here are: the classes need the JNI and org.json.
  */
 class HeldLinkRegistrationsTest {
 
-    private class FakeOps : HeldLinkOps {
-        var status = AppLinkStatus.NONE
-        var handler: ((Int) -> Unit)? = null
-        var opens = 0
-        var closes = 0
-        val sent = mutableListOf<String>()
-        /** Results for successive sends; a send beyond them is proved. */
-        val results = ArrayDeque<suspend () -> Boolean>()
+    private fun src(path: String) = File("src/main/kotlin/com/newendian/retichat/service/$path").readText()
 
-        override fun status(destHash: ByteArray) = status
-        override fun openHeld(destHash: ByteArray, app: String, aspectsCsv: String) { opens++ }
-        override fun close(destHash: ByteArray) { closes++ }
-        override suspend fun setStatusHandler(destHash: ByteArray, handler: (Int) -> Unit) { this.handler = handler }
-        override suspend fun sendData(destHash: ByteArray, app: String, aspectsCsv: String, payload: ByteArray): Boolean {
-            sent.add(String(payload))
-            return results.removeFirstOrNull()?.invoke() ?: true
+    private fun between(text: String, from: String, to: String): String {
+        val start = text.indexOf(from)
+        assertTrue("$from not found", start >= 0)
+        val end = text.indexOf(to, start + from.length)
+        assertTrue("$to not found after $from", end > start)
+        return text.substring(start, end)
+    }
+
+    private fun ordered(text: String, vararg needles: String): Boolean {
+        var from = 0
+        for (needle in needles) {
+            val at = text.indexOf(needle, from)
+            if (at < 0) return false
+            from = at + needle.length
         }
-    }
-
-    private fun registrations(ops: FakeOps) = HeldLinkRegistrations(
-        ByteArray(16), "fcm", "register", CoroutineScope(SupervisorJob() + Dispatchers.Default), ops,
-    ) { _, _ -> }
-
-    @Test
-    fun nothingIsSentBeforeTheHeldLinkIsEstablished() = runBlocking {
-        val ops = FakeOps()
-        val reg = registrations(ops)
-        reg.owe("token", "p".toByteArray())
-        assertEquals("the held link is opened", 1, ops.opens)
-        assertTrue("no send before its ACTIVE edge", ops.sent.isEmpty())
-
-        ops.status = AppLinkStatus.ACTIVE
-        reg.onActive()
-        assertEquals(listOf("p"), ops.sent)
-        assertTrue(reg.owedKeys().isEmpty())
-        assertEquals("closed once nothing is owed", 1, ops.closes)
-    }
-
-    /**
-     * The phone, 2026-09-26 03:45 UTC: the ACTIVE edge came while the first
-     * send was still running, was skipped, and the send then failed. Nothing
-     * sent the registration again. The edge now waits for the running send
-     * and sends what is still owed.
-     */
-    @Test
-    fun anActiveEdgeDuringAFailingSendIsNotLost() = runBlocking {
-        val ops = FakeOps()
-        ops.status = AppLinkStatus.ACTIVE
-        val firstSendStarted = CompletableDeferred<Unit>()
-        val firstSendMayEnd = CompletableDeferred<Unit>()
-        ops.results.add { firstSendStarted.complete(Unit); firstSendMayEnd.await(); false }
-        val reg = registrations(ops)
-
-        // One thread (runBlocking's): the edge is suspended on the lock,
-        // behind the running send, before that send is allowed to end.
-        val first = async { reg.owe("token", "p".toByteArray()) }
-        firstSendStarted.await()
-        val edge = async { reg.onActive() }
-        yield()
-        firstSendMayEnd.complete(Unit)
-        first.await()
-        edge.await()
-
-        assertEquals("sent again for the edge that came mid-send", listOf("p", "p"), ops.sent)
-        assertTrue(reg.owedKeys().isEmpty())
-        assertEquals(1, ops.closes)
+        return true
     }
 
     @Test
-    fun anUnprovedRegistrationStaysOwedUntilTheNextEdge() = runBlocking {
-        val ops = FakeOps()
-        ops.status = AppLinkStatus.ACTIVE
-        ops.results.add { false }
-        val reg = registrations(ops)
-
-        reg.owe("token", "p".toByteArray())
-        assertEquals(setOf("token"), reg.owedKeys())
-        assertEquals("the link stays for the next edge", 0, ops.closes)
-        assertEquals(1, ops.sent.size)
-
-        reg.onActive()
-        assertEquals(2, ops.sent.size)
-        assertTrue(reg.owedKeys().isEmpty())
+    fun aRelayIsOwedUntilTheHomeNodesHelloListsIt() {
+        // The hello lists the relays the node holds for this device; the device
+        // registers each it has that is not listed, and removes each listed that
+        // it no longer has. One not answered [true] goes again at the next hello:
+        // each new link brings one, and no timer sends it.
+        val hello = src("RfedHello.kt")
+        assertTrue(hello.contains(".put(\"relays\", if (home) RfedNotifyRegistrar.relays(app) else JSONArray())"))
+        assertTrue(hello.contains("RfedNotifyRegistrar.atHello(app, node, first.registerRelays, first.unregisterRelays)"))
+        val registrar = src("RfedNotifyRegistrar.kt")
+        val register = between(registrar, "private suspend fun registerRelay(", "private suspend fun send(")
+        assertTrue(
+            "once a run, and owed again when not answered true",
+            ordered(register, "if (alias == 0L || !relaysSent.add(key)) return", "send(app, node, \"/notify/register\", data)", "if (!ok) relaysSent.remove(key)"),
+        )
+        assertTrue("a run's sends are forgotten when its stack stops", between(registrar, "fun onStackStopped() {", "\n    }").contains("relaysSent.clear()"))
+        assertTrue("the answer is app-links' reading (§3.3)", between(registrar, "private suspend fun send(", "    /**").contains("RfedProtocol.accepted(path, answer)"))
+        // The relay through the bridge goes at once when the bridge has taken the token, unless the hello lists it.
+        val token = between(registrar, "fun tokenRegistered(context: Context, bridge: ByteArray) {", "private fun listed(")
+        assertTrue(ordered(token, "if (listed(hello, wake, bridge.toHex())) return", "scope.launch { registerRelay(app, node, bridge) }"))
+        assertFalse(register.contains("delay("))
     }
 
     @Test
-    fun aDeliveredRegistrationIsNotSentAgain() = runBlocking {
-        val ops = FakeOps()
-        ops.status = AppLinkStatus.ACTIVE
-        val reg = registrations(ops)
-        reg.owe("token", "p".toByteArray())
-        reg.owe("token", "p".toByteArray())
-        assertEquals(1, ops.sent.size)
-        assertEquals("no second link for it", 0, ops.opens)
-    }
-
-    @Test
-    fun theHandlerSendsOnActiveOnly() = runBlocking {
-        val ops = FakeOps()
-        val reg = registrations(ops)
-        reg.owe("token", "p".toByteArray())
-        ops.handler!!(AppLinkStatus.ESTABLISHING)
-        ops.handler!!(AppLinkStatus.DISCONNECTED)
-        yield()
-        assertTrue(ops.sent.isEmpty())
-    }
-
-    @Test
-    fun aForgottenRegistrationIsNotSent() = runBlocking {
-        val ops = FakeOps()
-        val reg = registrations(ops)
-        reg.owe("channel", "p".toByteArray())
-        reg.forget("channel")
-        ops.status = AppLinkStatus.ACTIVE
-        reg.onActive()
-        assertTrue(ops.sent.isEmpty())
+    fun theTokenGoesToTheBridgeOnceARunAndOnlyAfterItsOldFormRemovalIsProved() {
+        // §6.4: /register [token, env] at the bridge's rfed.push, on a link identified with
+        // the alias. §11.4: today's removal first, with Reticulum's proof asked for; the new
+        // form waits for that proof, and an unproved removal goes once more at the next start,
+        // never twice in one run and never a third time (James, 2026-11-24: "Yes, at next start").
+        val registrar = src("FcmTokenRegistrar.kt")
+        val body = between(registrar, "suspend fun registerIfNeeded(", "    private fun takeAskedAgain(")
+        assertTrue(
+            "once a run; one asked for while a step is under way goes after it",
+            ordered(body, "registered == key -> false", "inFlight -> { askedAgain = subscriberHash; false }", "!removed && removalSentThisRun -> false"),
+        )
+        assertTrue(ordered(
+            body,
+            "if (UserPreferences.getRfedOldTokenRemovalSends(context) >= 2) {",
+            "RfedProtocol.oldTokenRemoval(bridge, apple = false, device = subscriberHash) { proved ->",
+            "UserPreferences.setRfedOldTokenRemoved(context, true)",
+            "scope.launch { registerIfNeeded(context, subscriberHash) }",
+            "removalSentThisRun = true",
+            "return",
+            "RfedProtocol.bridgeToken(bridge, alias, token, null) { reply ->",
+            "registered = key",
+            "RfedNotifyRegistrar.tokenRegistered(context, bridge)",
+        ))
+        // Nothing went (no path to the bridge yet): it goes on the bridge's path event, not on a timer.
+        assertTrue(between(registrar, "private fun waitForBridge(", "    /**").contains("ConnectionStateManager.setEssentialDestinationReadyHandler(bridge) {"))
+        assertFalse(body.contains("delay("))
+        assertTrue("the next stack registers again", between(registrar, "fun onStackStopped() {", "\n    }").contains("registered = null"))
     }
 
     /** The stream needs the router and APP_LINKs, which register sets up. */
     @Test
     fun thePropagationStreamStartsAfterConnectionStateRegisters() {
-        val source = File("src/main/kotlin/com/newendian/retichat/service/StackRuntime.kt").readText()
+        val source = src("StackRuntime.kt")
         val register = source.indexOf("ConnectionStateManager.register(app, routerHandle)")
         val start = source.indexOf("PropagationStream.start(app, routerHandle, identityHandle, selfDestHash)")
         assertTrue(register >= 0 && start > register)
         assertTrue(source.contains("PropagationStream.stop()"))
-    }
-
-    @Test
-    fun theStreamOpenIsAcceptedOnlyOnTrue() {
-        assertTrue(PropagationStream.openAccepted(byteArrayOf(0x92.toByte(), 0xc3.toByte(), 0xc0.toByte())))
-        assertTrue(!PropagationStream.openAccepted(byteArrayOf(0x92.toByte(), 0xc2.toByte(), 0xc0.toByte())))
-        assertTrue(!PropagationStream.openAccepted(null))
     }
 }

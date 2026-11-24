@@ -36,31 +36,9 @@ class DistroCodecTest {
         assertEquals(hex, DistroCodec.parsePrivateKey(uri)!!.toHex())
     }
 
-    @Test
-    fun affirmativeResponses() {
-        assertTrue(DistroCodec.isAffirmative(byteArrayOf(0xc3.toByte())))
-        assertTrue(DistroCodec.isAffirmative(byteArrayOf(0x92.toByte(), 0xc3.toByte(), 0xc0.toByte())))
-        assertFalse(DistroCodec.isAffirmative(byteArrayOf(0xc2.toByte())))
-        assertFalse(DistroCodec.isAffirmative(byteArrayOf(0x91.toByte(), 0xc2.toByte())))
-        assertFalse(DistroCodec.isAffirmative(null))
-        assertFalse(DistroCodec.isAffirmative(ByteArray(0)))
-    }
-
-    @Test
-    fun decodesPullResponse() {
-        val hash = ByteArray(16) { 0x11 }
-        val blob = ByteArray(40) { 0x22 }
-        val data = byteArrayOf(0x92.toByte(), 0x91.toByte(), 0x92.toByte(), 0xc4.toByte(), 16) + hash +
-            byteArrayOf(0xc4.toByte(), 40) + blob + byteArrayOf(0xc3.toByte())
-        val (pairs, more) = DistroCodec.decodePullResponse(data)!!
-        assertEquals(1, pairs.size)
-        assertTrue(pairs[0].first.contentEquals(hash))
-        assertTrue(pairs[0].second.contentEquals(blob))
-        assertTrue(more)
-        val empty = byteArrayOf(0x92.toByte(), 0x90.toByte(), 0xc2.toByte())
-        assertEquals(0, DistroCodec.decodePullResponse(empty)!!.first.size)
-        assertNull(DistroCodec.decodePullResponse(byteArrayOf(0x91.toByte(), 0x90.toByte())))
-    }
+    // RFed's answers and pull pages are app-links' to read since RFed's standard,
+    // version 3 (RfedProtocol.accepted and .page; RfedLinkTest): today's `true` /
+    // `[true, nil]` answers and `[[[hash, blob], ...], more]` page are no longer read here.
 
     @Test
     fun seenListIsCappedAndDeduped() {

@@ -75,13 +75,14 @@ class DistroChannelPostsTest {
     }
 
     @Test
-    fun subscribingTheStreamPullsAndPushStayTheDevices() {
-        // RFed keys a subscription, a bound link, a deferred bucket and a wake by
-        // subscriber hash: under the distro the devices would steal each other's posts.
+    fun subscribingTheLinkPullsAndPushStayTheDevices() {
+        // RFed keys a subscription, the held link, a deferred bucket and a wake by
+        // the caller, the link's identity (RFed-spec-next RFed.md §3.1): under the
+        // distro the devices would steal each other's posts.
         for ((from, to) in listOf(
-            "private suspend fun subscribeOnServer(" to "/**\n     * Parse `/rfed/subscribe` response",
+            "private suspend fun subscribeOnServer(" to "private suspend fun refreshStampCost(",
             "suspend fun pullDeferred(" to "// ── Inbound blob dispatch",
-            "private suspend fun sendChannelStreamConfig(" to "// ── Send ──",
+            "// ── What a hello lists (RfedHello)" to "suspend fun moveChannels(",
             "private suspend fun leaveHere(" to "// ── Channels and the distro",
         )) {
             val text = body(from, to)
@@ -89,6 +90,12 @@ class DistroChannelPostsTest {
             assertFalse(from, text.contains("postingHandle"))
         }
         assertTrue(body("private suspend fun leaveHere(", "// ── Channels and the distro").contains("StackRuntime.identityHandle"))
+        // The held link identifies as this device, and its hello is this device's.
+        val link = File("src/main/kotlin/com/newendian/retichat/service/RfedLink.kt").readText()
+        val ensure = link.substringAfter("suspend fun ensure(").substringBefore("    /**")
+        assertTrue(ensure.contains("val identityHandle = StackRuntime.identityHandle"))
+        assertTrue(ensure.contains("RetichatBridge.appLinkSetOutboundSetup(\n                identityHandle,"))
+        assertFalse(ensure.contains("DistroManager"))
     }
 
     @Test

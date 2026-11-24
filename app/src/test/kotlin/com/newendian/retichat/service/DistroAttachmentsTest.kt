@@ -248,11 +248,15 @@ class DistroAttachmentsTest {
 
     @Test
     fun everyDistroArrivalGoesThroughHandleBlob() {
-        // Live: the propagation stream and rfed.delivery; deferred: /rfed/pull.
+        // Live: /lxmf/delivery on rfed.link (PropagationStream), and a fan-out that
+        // reaches the channel path; deferred: /distro/pull, which a hello's run pulls
+        // when its answer says the Distros wait (RFed-spec-next RFed.md §3.2, §5.4),
+        // at a start and on a wake alike.
         assertTrue(src("service/PropagationStream.kt").contains("RfedDistroClient.handleBlob(app, blob)"))
         assertTrue(src("service/RfedChannelClient.kt").contains("RfedDistroClient.handleBlob(appContext, inner)"))
         assertTrue(body(client, "suspend fun pullOutcome(").contains("handleBlob(context, blob)"))
-        assertTrue(src("service/WakeWorker.kt").contains("RfedDistroClient.pull(applicationContext)"))
+        assertTrue(src("service/RfedHello.kt").contains("val pulled = RfedDistroClient.pull(app)"))
+        assertTrue(src("service/WakeWorker.kt").contains("RfedHello.collect(app, home)"))
         // And handleBlob is the one caller of onDistroMessageReceived.
         val callers = File("src/main/kotlin").walk().filter { it.extension == "kt" }
             .sumOf { Regex("\\.onDistroMessageReceived\\(").findAll(it.readText()).count() }

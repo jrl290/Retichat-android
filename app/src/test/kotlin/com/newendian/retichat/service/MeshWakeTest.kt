@@ -8,15 +8,20 @@ import org.junit.Test
 import java.io.File
 
 /**
- * This device as its own RFed Notify relay, so RFed can wake it over the
- * mesh (James, 2026-10-23: "have rfed send the notify ping directly to the
- * requesting device as well. Then RTNode would be able to push those
- * notifications to wake Retichat at low power"). Port of
+ * This device's own wake address, so RFed can wake it over the mesh (James,
+ * 2026-10-23: "have rfed send the notify ping directly to the requesting
+ * device as well. Then RTNode would be able to push those notifications to
+ * wake Retichat at low power"). RFed-spec-next `RFed.md` §6.5: with a mesh
+ * radio set up, or over a low data rate connection to its node, the device
+ * hosts `rfed.notify` under its alias and registers a relay with no bridge; a
+ * wake is one packet encrypted to the alias (§6.3),
+ * which app-links opens (`rfed_app::open_wake`) to flat JSON. Port of
  * Retichat-ios/tests/MeshWakeTests.swift.
  *
  * The rules are pure; the JNI, the registrar and the stack are asserted on
  * their source, as OnlineInterfaceCountContractTest does: the .so is not
- * loaded in a JVM test.
+ * loaded in a JVM test, and org.json is android.jar's stub here, which is why
+ * MeshWake reads the opened wake itself.
  */
 class MeshWakeTest {
 
@@ -24,68 +29,63 @@ class MeshWakeTest {
 
     @Test
     fun wantedOnlyWithABluetoothRadio() {
-        assertFalse("no Bluetooth radio: no relay of its own (FCM only)", MeshWake.wanted(savedRNode = false, rtnodeSwitchOn = false))
+        assertFalse("no Bluetooth radio: no wake address of its own (FCM only)", MeshWake.wanted(savedRNode = false, rtnodeSwitchOn = false))
         assertTrue("an enabled saved RNode: hosted", MeshWake.wanted(savedRNode = true, rtnodeSwitchOn = false))
         assertTrue("the Nearby RTNode switch on: hosted", MeshWake.wanted(savedRNode = false, rtnodeSwitchOn = true))
         assertTrue("and with both", MeshWake.wanted(savedRNode = true, rtnodeSwitchOn = true))
     }
 
-    private fun hash(byte: Int) = ByteArray(16) { byte.toByte() }
-    private fun bytes(vararg b: Int) = ByteArray(b.size) { b[it].toByte() }
+    private fun hash(byte: Int, size: Int = 16) = ByteArray(size) { byte.toByte() }
+    private fun hex(byte: Int, size: Int = 16) = "%02x".format(byte).repeat(size)
 
-    /** msgpack as RFed's encode_wake_payload writes it: str keys, bin8 values. */
-    private fun key(s: String) = bytes(0xa0 or s.length) + s.toByteArray()
-    private fun bin(d: ByteArray) = bytes(0xc4, d.size) + d
-
-    private val receiver = hash(0x11)
-    private val sender = hash(0x22)
+    private val node = hash(0x11)
+    private val message = hash(0x44, 32)
     private val channel = hash(0x33)
 
-    @Test
-    fun parsesTheWakesRfedSends() {
-        val lxmf = bytes(0x82) + key("receiver") + bin(receiver) + key("sender") + bin(sender)
-        assertEquals("an LXMF wake: receiver and sender", MeshWake.Wake(receiver, sender), MeshWake.parse(lxmf))
-
-        val distro = bytes(0x81) + key("receiver") + bin(receiver)
-        assertEquals("a distro wake: the receiver alone", MeshWake.Wake(receiver), MeshWake.parse(distro))
-
-        val chan = bytes(0x82) + key("channel") + bin(channel) + key("receiver") + bin(receiver)
-        assertTrue("a channel wake, keys in any order", MeshWake.parse(chan)?.channel.contentEquals(channel))
-
-        val map16 = bytes(0xde, 0x00, 0x01) + key("receiver") + bin(receiver)
-        assertTrue("a map16 header", MeshWake.parse(map16)?.receiver.contentEquals(receiver))
-
-        val later = bytes(0x83) + key("receiver") + bin(receiver) +
-            key("message") + bin(ByteArray(32) { 0x44 }) +
-            key("count") + bytes(0x05)
-        assertTrue(
-            "fields RFed adds later (a 32-byte bin, an int) do not stop the wake",
-            MeshWake.parse(later)?.receiver.contentEquals(receiver),
-        )
+    /** A wake as app-links' `wake_json` writes it (serde_json: keys sorted, no spaces). */
+    private fun opened(node: String?, message: String, channel: String?, namesHome: Boolean): String {
+        fun s(v: String?) = if (v == null) "null" else "\"$v\""
+        return "{\"channel\":${s(channel)},\"message\":${s(message)},\"names_home\":$namesHome,\"node\":${s(node)},\"ok\":true}"
     }
 
-    /** RFed-spec Notify.md 1cd0e63: the wake names its message by its transient id, and an LXMF wake names no sender. */
     @Test
-    fun aWakeNamesItsMessage() {
-        val message = ByteArray(32) { 0x44 }
-        val named = bytes(0x82) + key("receiver") + bin(receiver) + key("message") + bin(message)
-        assertEquals("a wake names its message", MeshWake.Wake(receiver, message = message), MeshWake.parse(named))
-        val short = bytes(0x82) + key("receiver") + bin(receiver) + key("message") + bin(hash(0x44))
-        val wake = MeshWake.parse(short)
-        assertTrue("a message id that is not 32 bytes is left out, and the wake goes on", wake != null && wake.message == null)
+    fun readsTheWakeTheAliasOpened() {
+        // §6.3: [node, message, channel or nil].
+        val lxmf = opened(hex(0x11), hex(0x44, 32), null, namesHome = true)
+        assertEquals(
+            "an LXMF wake (for the device or its Distro): the node and the message, no channel",
+            MeshWake.Wake(node, message = message, namesHome = true), MeshWake.parse(lxmf),
+        )
+
+        val post = opened(hex(0x11), hex(0x44, 32), hex(0x33), namesHome = true)
+        assertEquals("a post's wake names its channel", MeshWake.Wake(node, message, channel, namesHome = true), MeshWake.parse(post))
+
+        val reordered = "{ \"ok\": true, \"node\": \"${hex(0x11)}\", \"names_home\": true,\n" +
+            "  \"message\": \"${hex(0x44, 32)}\", \"channel\": \"${hex(0x33)}\" }"
+        assertEquals("keys in any order, with spaces", MeshWake.parse(post), MeshWake.parse(reordered))
+    }
+
+    /** §6.3: the device acts only on a wake from its home or backup node; app-links says which (`names_home`). */
+    @Test
+    fun aWakeSaysWhetherItNamesHome() {
+        val elsewhere = MeshWake.parse(opened(hex(0x11), hex(0x44, 32), null, namesHome = false))
+        assertTrue("a wake from another node opens, and says so", elsewhere != null && !elsewhere.namesHome)
+        val unsaid = MeshWake.parse("{\"ok\":true,\"node\":\"${hex(0x11)}\",\"message\":\"${hex(0x44, 32)}\"}")
+        assertTrue("one that does not say is not taken for home", unsaid != null && !unsaid.namesHome)
     }
 
     @Test
     fun dropsAnythingElse() {
-        val distro = bytes(0x81) + key("receiver") + bin(receiver)
-        assertNull("no receiver: dropped", MeshWake.parse(bytes(0x81) + key("sender") + bin(sender)))
-        assertNull("a receiver that is not 16 bytes: dropped", MeshWake.parse(bytes(0x81) + key("receiver") + bin(ByteArray(8) { 1 })))
-        assertNull("a receiver as a string, not bin: dropped", MeshWake.parse(bytes(0x81) + key("receiver") + key("0123456789abcdef")))
-        assertNull("trailing bytes: dropped", MeshWake.parse(distro + bytes(0x00)))
-        assertNull("a short map: dropped", MeshWake.parse(bytes(0x82) + key("receiver") + bin(receiver)))
-        assertNull("empty: dropped", MeshWake.parse(ByteArray(0)))
-        assertNull("not a map: dropped", MeshWake.parse(bytes(0x93, 0x01, 0x02, 0x03)))
-        assertNull("a cut-off value: dropped", MeshWake.parse(bytes(0x81) + key("receiver") + bytes(0xc4, 0x10, 0x01)))
+        assertNull("one the alias did not open: dropped", MeshWake.parse("{\"ok\":false}"))
+        assertNull("no node: dropped", MeshWake.parse(opened(null, hex(0x44, 32), null, namesHome = true)))
+        assertNull("a node that is not 16 bytes: dropped", MeshWake.parse(opened(hex(0x11, 8), hex(0x44, 32), null, namesHome = true)))
+        assertNull("a node that is not hex: dropped", MeshWake.parse(opened("zz".repeat(16), hex(0x44, 32), null, namesHome = true)))
+        assertNull("a node of odd length: dropped", MeshWake.parse(opened(hex(0x11) + "1", hex(0x44, 32), null, namesHome = true)))
+        assertNull("empty: dropped", MeshWake.parse(""))
+        assertNull("not JSON: dropped", MeshWake.parse("not a wake"))
+
+        val shortChannel = MeshWake.parse(opened(hex(0x11), hex(0x44, 32), hex(0x33, 8), namesHome = true))
+        assertTrue("a channel that is not 16 bytes is left out, and the wake goes on", shortChannel != null && shortChannel.channel == null)
     }
 
     // ── The source ──────────────────────────────────────────────────────
@@ -98,7 +98,7 @@ class MeshWakeTest {
         if (start < 0) return ""
         val rest = text.substring(start + marker.length)
         val ends = listOf("\n    fun ", "\n    private fun ", "\n    private suspend fun ", "\n    suspend fun ",
-            "\n    internal fun ", "\n#[no_mangle]", "\n#[cfg(test)]", "\n}\n")
+            "\n    internal fun ", "\n    /**", "\n#[no_mangle]", "\n#[cfg(test)]", "\n}\n")
             .map { rest.indexOf(it) }.filter { it >= 0 }
         return rest.substring(0, ends.minOrNull() ?: rest.length)
     }
@@ -114,93 +114,96 @@ class MeshWakeTest {
     }
 
     @Test
-    fun theJniHostsRfedNotifyAndDeliversEachWake() {
-        val rust = source("../rust/retichat-jni/src/lib.rs")
+    fun theJniHostsTheWakeAddressAndHandsOnEachWake() {
+        val rust = source("../rust/retichat-jni/src/rfed.rs")
         val bridge = source("src/main/kotlin/com/newendian/retichat/bridge/RetichatBridge.kt")
+        val protocol = source("src/main/kotlin/com/newendian/retichat/service/RfedProtocol.kt")
 
+        // app-links hosts rfed.notify under the alias, proving every packet (§6.5).
+        val host = member(rust, "fn Java_com_newendian_retichat_bridge_RetichatBridge_nativeRfedHostWake(")
         assertTrue(
-            "the relay is rfed.notify, inbound, under the device's identity",
-            ordered(member(rust, "fn notify_relay_destination("), listOf("Destination::new_inbound(", "DestinationType::Single", "\"rfed\"", "\"notify\"")),
+            "hosted under the alias, each wake opened for the home addresses and handed to the callback",
+            ordered(host, listOf("identity(alias)", "json_callback(&env, &callback)", "rfed_app::host_wake(&alias, addresses(&env, &home), on_wake)")),
         )
-        val start = member(rust, "fn Java_com_newendian_retichat_bridge_RetichatBridge_nativeNotifyRelayStart(")
+        assertTrue("the callback is onJson(String)", member(rust, "fn json_callback(").contains("\"onJson\", \"(Ljava/lang/String;)V\""))
         assertTrue(
-            "each wake goes to the callback; registered, then published so RFed has a path",
-            ordered(start, listOf("set_packet_callback(", "Transport::register_destination(", "Transport::publish_destination(")),
+            "a wake through a bridge is opened the same way (§6.3)",
+            member(rust, "fn Java_com_newendian_retichat_bridge_RetichatBridge_nativeRfedOpenWake(")
+                .contains("rfed_app::open_wake(&alias, &jbytes_to_vec(&env, &encrypted), &addresses(&env, &home))"),
         )
-        assertTrue(
-            "refreshed every 30 minutes like lxmf.delivery, with no app_data",
-            start.contains("from_secs(30 * 60)") && start.contains("None,\n    );"),
-        )
-        assertFalse("wakes are not proved (RFed sends them unproved)", start.contains("set_proof_strategy"))
-        assertTrue("the callback is onWake(ByteArray)", start.contains("\"onWake\",\n                \"([B)V\""))
-        assertTrue("stop unpublishes it", member(rust, "fn notify_relay_stop(").contains("Transport::unpublish_destination("))
-        assertTrue(
-            rust.contains("fn Java_com_newendian_retichat_bridge_RetichatBridge_nativeNotifyRelayStop("),
-        )
+        val announce = member(rust, "fn Java_com_newendian_retichat_bridge_RetichatBridge_nativeRfedAnnounceWake(")
+        assertTrue("announced with no app_data", announce.contains("AppLinks::announce_held(&address, None, &names)"))
+        assertTrue("on every interface up when none is named", announce.contains("Transport::online_interface_names()"))
 
-        assertTrue(bridge.contains("private external fun nativeNotifyRelayStart(identityHandle: Long, callback: MeshWakeCallback): ByteArray?"))
-        assertTrue(bridge.contains("private external fun nativeNotifyRelayStop(): Int"))
-        assertTrue(bridge.contains("fun onWake(payload: ByteArray)"))
+        assertTrue(bridge.contains("external fun nativeRfedHostWake(alias: Long, home: ByteArray, callback: RfedJsonCallback): Int"))
+        assertTrue(bridge.contains("fun interface RfedJsonCallback {\n    fun onJson(json: String)"))
+        assertTrue(
+            "the home addresses go as one array of 16-byte addresses",
+            protocol.contains("RetichatBridge.nativeRfedHostWake(alias, home.fold(ByteArray(0)) { a, b -> a + b }, RfedJsonCallback { onWake(it) }) == 0"),
+        )
         val proguard = source("proguard-rules.pro")
-        assertTrue("the callback survives R8", proguard.contains("-keep interface com.newendian.retichat.bridge.MeshWakeCallback { *; }"))
+        assertTrue("the callback survives R8", proguard.contains("-keep interface com.newendian.retichat.bridge.RfedJsonCallback { *; }"))
     }
 
     @Test
-    fun theRegistrarOwesTheRelayLikeTheFcmRelay() {
+    fun theRegistrarHostsTheWakeAddressAndRegistersItsRelayWithNoBridge() {
         val registrar = source("src/main/kotlin/com/newendian/retichat/service/RfedNotifyRegistrar.kt")
 
-        val register = member(registrar, "fun registerMeshRelay(")
-        assertTrue("registered through the owed registrations", register.contains("oweMeshRegistrations("))
-        val payloads = member(registrar, "private fun meshPayloads(")
+        val host = member(registrar, "fun hostWake(app: RetichatApp, onWake: (String) -> Unit) {")
+        assertTrue("once a run, under the alias", host.contains("if (hostedWake != null || alias == 0L) return"))
         assertTrue(
-            "for LXMF wakes (direct messages and the distro), then each channel with push on",
-            ordered(payloads, listOf("channelHash = null", "channelHashes.map", "channelKey(channelHash, relayHex, identityHandle)")),
-        )
-        val owe = member(registrar, "private suspend fun oweMeshRegistrations(")
-        assertTrue(
-            "an unregistration still owed is withdrawn before the registration is owed",
-            ordered(owe, listOf("unregistrations?.forget(key)", "registrations.owe(key, payload)")),
-        )
-
-        val unregister = member(registrar, "fun unregisterMeshRelay(")
-        assertTrue("unregistered as \"unregister\"", unregister.contains("meshPayloads(\"unregister\""))
-        assertTrue(
-            "a registration still owed is withdrawn, then the unregistration is owed",
-            ordered(unregister, listOf("registrations?.forget(key)", "unregistrations.forget(key)", "unregistrations.owe(key, payload)")),
-        )
-        val unregistrations = member(registrar, "private fun meshUnregistrationsFor(")
-        assertTrue("on /notify/unregister, proved by rfed's true", unregistrations.contains("RfedLinkOps(app, node, UNREGISTER, scope)"))
-        assertTrue(
-            "and the saved relay forgotten once rfed has proved all of them",
-            ordered(member(registrar, "private fun meshUnregistrationProved("), listOf("meshUnproved.isNotEmpty()", "setMeshWakeRelayHex(context, null)")),
+            "hosted for the home node, then announced when it has not been in the last day (§6.5)",
+            ordered(host, listOf("RfedProtocol.hostWake(alias, home, onWake)", "hostedWake = wakeAddress()", "24 * 3600 * 1000L", "RfedProtocol.announceWake(alias, null)")),
         )
         assertTrue(
-            "a node change unregisters the mesh relay from the old node too",
-            member(registrar, "fun deregisterFrom(").contains("getMeshWakeRelayHex"),
+            "its relay with no bridge goes at once when the hello is in and does not list it",
+            host.contains("if (!listed(hello, wake, null)) scope.launch { registerRelay(app, node, null) }"),
         )
+        assertTrue(
+            "the hello's list 3 has [wake address, nil] only while it is hosted",
+            member(registrar, "fun relays(context: Context): JSONArray {")
+                .contains("if (hostedWake != null) rows.put(JSONArray().put(wake).put(org.json.JSONObject.NULL))"),
+        )
+        assertTrue(
+            "a relay is registered by the alias's public key and its bridge (§6.2)",
+            member(registrar, "private suspend fun registerRelay(")
+                .contains("mapOf(\"path\" to \"/notify/register\", \"alias_key\" to aliasKey.toHex(), \"bridge\" to bridge?.toHex())"),
+        )
+        assertTrue(
+            "and removed by its wake address and bridge",
+            member(registrar, "suspend fun atHello(")
+                .contains("mapOf(\"path\" to \"/notify/unregister\", \"wake_address\" to wake, \"bridge\" to bridge)"),
+        )
+        assertTrue("the stack's stop takes the hosted address with it", member(registrar, "fun onStackStopped() {").contains("hostedWake = null"))
     }
 
+    /** §6.2: there is no relay for a channel; "wake me for this channel" is the flag on the subscription (§4.1). */
     @Test
     fun channelWakesFollowThePushToggle() {
-        val registrar = source("src/main/kotlin/com/newendian/retichat/service/RfedNotifyRegistrar.kt")
+        val client = source("src/main/kotlin/com/newendian/retichat/service/RfedChannelClient.kt")
         assertTrue(
-            "registerForChannel registers the hosted relay for the channel too",
-            member(registrar, "fun registerForChannel(").contains("StackRuntime.meshRelayHex"),
+            "the toggle saves the setting and subscribes again",
+            ordered(member(client, "suspend fun enableChannelPush("), listOf("setChannelPushEnabled(appContext, channelHashHex, true)", "setWakeFlag(channelHashHex)")) &&
+                ordered(member(client, "suspend fun disableChannelPush("), listOf("setChannelPushEnabled(appContext, channelHashHex, false)", "setWakeFlag(channelHashHex)")),
         )
+        assertTrue("setWakeFlag subscribes", member(client, "private suspend fun setWakeFlag(").contains("subscribeOnServer(channelHashBytes, rfedNode, identityHandle)"))
+        val subscribe = member(client, "private suspend fun subscribeOnServer(")
         assertTrue(
-            "deregisterForChannel unregisters it too",
-            member(registrar, "fun deregisterForChannel(").contains("listOfNotNull(relayHexOrNull(context), StackRuntime.meshRelayHex)"),
+            "with the push setting as the wake flag",
+            ordered(subscribe, listOf("val wake = UserPreferences.isChannelPushEnabled(appContext, channelHex)",
+                "mapOf(\"path\" to \"/channel/subscribe\", \"channel\" to channelHex, \"wake\" to wake)")),
         )
     }
 
     @Test
-    fun theStackHostsItOnlyWithABluetoothRadio() {
+    fun theStackHostsItWithABluetoothRadioOrOverALowDataRateConnection() {
         val stack = source("src/main/kotlin/com/newendian/retichat/service/StackRuntime.kt")
 
         val bootstrap = member(stack, "private suspend fun bootstrap(")
         assertTrue(
-            "hosted after the lxmf.delivery publish, before the RTNode starts (its up-edge announces it)",
-            ordered(bootstrap, listOf("transportPublishDestination(selfDestHash", "setUpMeshWake(app, withChannels = false)", "RTNodeBluetooth.start(")),
+            "hosted after the lxmf.delivery publish and the alias, before the RTNode starts (its up-edge announces it)",
+            ordered(bootstrap, listOf("transportPublishDestination(selfDestHash", "RfedNotifyRegistrar.loadAlias(app)",
+                "setUpMeshWake(app, withChannels = false)", "RTNodeBluetooth.start(")),
         )
         val setUp = member(stack, "private suspend fun setUpMeshWake(")
         assertTrue(
@@ -208,10 +211,27 @@ class MeshWakeTest {
             setUp.contains("MeshWake.wanted(") && setUp.contains("rtnodeSwitchOn = UserPreferences.isRtnodeBluetoothEnabled(app)"),
         )
         assertTrue(
-            "hosted first, then remembered and registered",
-            ordered(setUp, listOf("RetichatBridge.notifyRelayStart(", "meshRelayHex = relayHex", "setMeshWakeRelayHex(app, relayHex)", "registerMeshRelay(")),
+            "with none it hosts none (the home node's hello removes the relay it still lists)",
+            ordered(setUp, listOf("if (!wanted) return", "hostWake(app)")),
         )
-        assertTrue("with no radio, a relay registered before is unregistered", setUp.contains("unregisterMeshRelay("))
+        assertTrue(
+            "each wake it hosts goes to onMeshWake",
+            member(stack, "fun hostWake(app: RetichatApp) {").contains("RfedNotifyRegistrar.hostWake(app) { opened -> onMeshWake(app, opened) }"),
+        )
+        // §6.5: also when the first link of a start to the home node came up over
+        // a low data rate connection (the round trip Reticulum measured, over 1 s).
+        val link = source("src/main/kotlin/com/newendian/retichat/service/RfedLink.kt")
+        assertTrue(
+            "judged once a start, at the home node's first ACTIVE link",
+            ordered(member(link, "private fun judgeConnection("), listOf(
+                "if (node != normal(UserPreferences.getEffectiveRfedNodeIdentityHash(app))) return",
+                "if (!connectionJudged.compareAndSet(false, true)) return",
+                "val slow = RetichatBridge.appLinkRouteSpeed(dest) == RetichatBridge.RouteSpeed.SLOW",
+                "if (slow) StackRuntime.hostWake(app)",
+            )),
+        )
+        assertTrue(member(link, "private fun onActive(").contains("judgeConnection(app, node)"))
+        assertTrue("each start judges again", member(link, "fun reset() {").contains("connectionJudged.set(false)"))
 
         val apply = member(stack, "suspend fun applyRtnodeBluetoothSetting(")
         assertTrue(
@@ -219,12 +239,15 @@ class MeshWakeTest {
             ordered(apply, listOf("setUpMeshWake(app, withChannels = true)", "RTNodeBluetooth.start(")),
         )
         assertTrue(
-            "the switch applied off: Bluetooth stops, then the relay is unregistered",
+            "the switch applied off: Bluetooth stops first",
             ordered(apply, listOf("RTNodeBluetooth.stop()", "setUpMeshWake(app, withChannels = true)")),
         )
 
         val stop = member(stack, "private fun shutdownNow(")
-        assertTrue("stopped before the stack shuts down", ordered(stop, listOf("RetichatBridge.notifyRelayStop()", "RetichatBridge.shutdown()")))
+        assertTrue(
+            "the wake address goes before the stack shuts down",
+            ordered(stop, listOf("RTNodeBluetooth.stop()", "RfedNotifyRegistrar.onStackStopped()", "RetichatBridge.shutdown()")),
+        )
     }
 
     @Test
@@ -234,8 +257,9 @@ class MeshWakeTest {
 
         val wake = member(stack, "private fun onMeshWake(")
         assertTrue(
-            "parsed; one for another receiver is ignored; any other collects, a channel wake for a joined channel",
-            ordered(wake, listOf("MeshWake.parse(payload)", "wake.receiver.contentEquals(selfDestHash)", "RfedCollect.request(app, \"a wake for message", "not joined here: ignored", "RfedCollect.request(app, \"a wake for channel")),
+            "opened; one the alias did not open or naming another node is ignored (§6.3); any other collects, a channel wake for a joined channel",
+            ordered(wake, listOf("MeshWake.parse(opened)", "wake == null ->", "!wake.namesHome ->", "RfedCollect.request(app, \"a wake for message",
+                "not joined here: ignored", "RfedCollect.request(app, \"a wake for channel")),
         )
         // Staging, 2026-11-05: over LoRa WakeWorker's 25 s budget ran out on
         // its pull of every channel, and the propagation sync never ran.

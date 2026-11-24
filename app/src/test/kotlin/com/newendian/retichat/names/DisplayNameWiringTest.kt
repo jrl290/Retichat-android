@@ -108,7 +108,10 @@ class DisplayNameWiringTest {
         // Distro unwrap carries the name state and the signature result.
         val distro = src("service/RfedDistroClient.kt")
         assertTrue(distro.contains("\"display_name_state\"") && distro.contains("\"unverified_reason\""))
-        assertTrue(distro.contains("distroAnnouncePayload(distro, announceName)"))
+        // The Distro's announce carries the Announce Display Name: app-links writes its
+        // app_data (RFed-spec-next RFed.md §5.2), and the announce is made with it.
+        assertTrue(distro.contains("val appData = RfedProtocol.distroAppData(announceName)"))
+        assertTrue(distro.contains("appData?.let { RfedProtocol.distroAnnounce(distro, it, null) }"))
     }
 
     @Test

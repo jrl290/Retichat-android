@@ -51,17 +51,19 @@ class ConnectionStateManagerTest {
     }
 
     @Test
-    fun liveStreamFiltersIncludeOnlyOpenedChannelsForNode() {
-        val filters = RfedChannelClient.liveStreamFilterIds(
-            channels = listOf(
-                ChannelEntity(id = "aa", channelName = "a", rfedNodeIdentityHashHex = "node1"),
-                ChannelEntity(id = "bb", channelName = "b", rfedNodeIdentityHashHex = "node1"),
-                ChannelEntity(id = "cc", channelName = "c", rfedNodeIdentityHashHex = "node2"),
-            ),
-            nodeIdentityHashHex = "node1",
-            openedChannelIds = setOf("bb", "cc"),
-        )
-        assertEquals(listOf("bb"), filters)
+    fun openingAChannelHoldsItsNodesLinkWithNoStreamOfItsOwn() {
+        // RFed-spec-next RFed.md §3.2, §3.4: the hello makes the held link this
+        // device's at the node, which pushes every channel subscribed there on
+        // it. The per-channel stream (`/channel/stream/open` with the opened
+        // channels as its filter) is gone: opening a channel only sees that its
+        // node's link is held, where this device holds one.
+        val channelClient = sourceFile("src/main/kotlin/com/newendian/retichat/service/RfedChannelClient.kt")
+        val opened = channelClient.substringAfter("suspend fun markChannelOpenedForStreaming(").substringBefore("    // ──")
+        assertTrue(opened.contains("reconfigureChannelStreams()"))
+        val reconfigure = channelClient.substringAfter("private suspend fun reconfigureChannelStreams()").substringBefore("    // ──")
+        assertTrue(reconfigure.contains("if (RfedLink.holdsNoLink(node)) continue"))
+        assertTrue(reconfigure.contains("RfedLink.ensure(app, node)"))
+        assertFalse(channelClient.contains("\"/channel/stream/open\""))
     }
 
     @Test
@@ -71,7 +73,7 @@ class ConnectionStateManagerTest {
 
         assertEquals("aa", RfedChannelClient.pullStateKey(first))
         assertEquals("bb", RfedChannelClient.pullStateKey(second))
-        assertEquals(listOf(first, second), RfedChannelClient.channelsForWakePull(listOf(first, second)))
+        assertEquals("AA and aa are one channel's pull", RfedChannelClient.pullStateKey(first.copy(id = "AA")), RfedChannelClient.pullStateKey(first))
     }
 
     @Test
@@ -81,7 +83,9 @@ class ConnectionStateManagerTest {
         val app = sourceFile("src/main/kotlin/com/newendian/retichat/RetichatApp.kt")
         val stackRuntime = sourceFile("src/main/kotlin/com/newendian/retichat/service/StackRuntime.kt")
 
-        assertTrue(channelClient.contains("RfedLink.request(app, rfedNode, \"/channel/pull\", msgpackBin(channelHashBytes))"))
+        // RFed-spec-next RFed.md §4.4: `/channel/pull` {channel}, the request app-links makes.
+        assertTrue(channelClient.contains("RfedProtocol.request(mapOf(\"path\" to \"/channel/pull\", \"channel\" to channelHashBytes.toHex()))"))
+        assertTrue(channelClient.contains("RfedLink.request(app, rfedNode, \"/channel/pull\", request)"))
         assertFalse(channelClient.contains("listOf(\"channel\", \"pull\")"))
 
         assertTrue(conversation.contains("retainRfedLinkMonitor()"))
@@ -96,18 +100,19 @@ class ConnectionStateManagerTest {
     }
 
     @Test
-    fun wakePropagationPullForcesFreshPropagationLinkReadyEdge() {
+    fun aWakeCollectsThroughTheHomeNodesHelloAndItsLxmfGoesOnRfedLink() {
+        // RFed-spec-next RFed.md §3.2, §8: a wake no longer reopens a link to
+        // the node's lxmf.propagation for its own pull. The home node's hello
+        // says what waits; LXMF held for this device is fetched at the home
+        // node only, on rfed.link (the carrier), held for the whole sync.
         val wakeWorker = sourceFile("src/main/kotlin/com/newendian/retichat/service/WakeWorker.kt")
+        val hello = sourceFile("src/main/kotlin/com/newendian/retichat/service/RfedHello.kt")
         val propagation = sourceFile("src/main/kotlin/com/newendian/retichat/service/PropagationSync.kt")
-        val connectionState = sourceFile("src/main/kotlin/com/newendian/retichat/service/ConnectionStateManager.kt")
 
-        assertTrue(wakeWorker.contains("PropagationSync.runOnce(applicationContext, requireFreshTransport = true)"))
-        // Not with a node of protocol version 2: its sync goes on rfed.link,
-        // and no link to its lxmf.propagation is opened (RFed-spec/Link.md).
-        assertTrue(propagation.contains("if (requireFreshTransport && !viaRfedLink)"))
-        assertTrue(propagation.contains("ConnectionStateManager.reopenPersistentAppLinkAndAwaitActive("))
-        assertTrue(propagation.contains("\"lxmf\",") && propagation.contains("\"propagation\","))
-        assertTrue(connectionState.contains("suspend fun reopenPersistentAppLinkAndAwaitActive("))
-        assertTrue(connectionState.contains("RetichatBridge.appLinkReopen(rh, destHash)"))
+        assertTrue(wakeWorker.contains("RfedHello.collect(app, home)"))
+        assertFalse(wakeWorker.contains("requireFreshTransport = true"))
+        assertTrue(hello.contains("if (home && first.fetchLxmf) PropagationSync.runOnce(app)"))
+        assertTrue(propagation.contains("RfedPropagationCarrier.sync(app, rfedNode)?.contentEquals(nodeHash) == true"))
+        assertTrue(propagation.contains("RfedLink.holding(rfedNode) { requestAndFollow(context, routerHandle, identityHandle, nodeHash) }"))
     }
 }

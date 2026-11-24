@@ -1,155 +1,144 @@
 package com.newendian.retichat.service
 
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
-import org.junit.Assert.fail
 import org.junit.Test
 import java.io.File
 
 /**
- * Stack start with a distro: the distro's queue is pulled and applied before the
- * persisted channels are subscribed again (DistroFirst). Found in private staging,
- * 2026-10-10: on a push wake RFed saw /rfed/subscribe, then 0.3 s later the
- * /rfed/unsubscribe of a sibling's leave the wake's pull applied, and a post
- * fanned out between them reached a device whose distro had left the channel.
- * Also the truth rule for the pull's and the announce's no-answer lines.
+ * Stack start with a distro: the distro's queue is pulled and applied before any
+ * persisted channel is subscribed again. Found in private staging, 2026-10-10: on a
+ * push wake RFed saw /rfed/subscribe, then 0.3 s later the /rfed/unsubscribe of a
+ * sibling's leave the wake's pull applied, and a post fanned out between them
+ * reached a device whose distro had left the channel. Also the truth rule for the
+ * pull's and the announce's no-answer lines.
+ *
+ * Since RFed's standard, version 3 (Android 18caf3b), a start sends nothing per
+ * channel: the node keeps a subscription (RFed-spec-next RFed.md §4.1), and the
+ * hello on each new link lists what it holds and what waits (§3.2). RfedHello
+ * brings the two in step in James's order, the Distro first. The gate that ran
+ * the start's pull before its re-subscription (DistroFirst) has no caller now,
+ * and its tests went with it. RfedHello needs org.json and the JNI, so its order
+ * is pinned on its source.
  */
 class DistroFirstResubscribeTest {
     private fun src(path: String) = File("src/main/kotlin/com/newendian/retichat/$path").readText()
 
-    private class Device(vararg held: String) {
-        val channels = held.toMutableList()
-        val wire = mutableListOf<String>()
-        val said = mutableListOf<Pair<String, Boolean>>()
-
-        /** RFed's queue holds a sibling's leave of #b: the pull applies it here. */
-        suspend fun pullApplyingLeaveOfB(): RfedDistroClient.PullOutcome {
-            wire += "/rfed/pull"
-            if (channels.remove("b")) wire += "/rfed/unsubscribe #b"
-            return RfedDistroClient.PullOutcome(1, null)
+    private fun ordered(text: String, vararg needles: String): Boolean {
+        var from = 0
+        for (needle in needles) {
+            val at = text.indexOf(needle, from)
+            if (at < 0) return false
+            from = at + needle.length
         }
-
-        suspend fun resubscribe() {
-            for (c in channels) wire += "/rfed/subscribe #$c"
-        }
-
-        suspend fun start(
-            hasDistro: Boolean,
-            stopped: () -> Boolean = { false },
-            pull: suspend () -> RfedDistroClient.PullOutcome,
-        ) = DistroFirst.thenResubscribe(hasDistro, pull, stopped, { line, warning -> said += line to warning }) { resubscribe() }
+        return true
     }
 
     @Test
-    fun aSiblingsLeaveThePullAppliesIsNeverSubscribedAgain() = runBlocking {
-        val d = Device("a", "b")
-        d.start(hasDistro = true) { d.pullApplyingLeaveOfB() }
-        assertEquals(
-            "the leave is applied before any channel is subscribed again, and the left channel is not",
-            listOf("/rfed/pull", "/rfed/unsubscribe #b", "/rfed/subscribe #a"),
-            d.wire,
-        )
-        assertEquals(listOf("Distro queue pulled and applied first (1 blob(s)): persisted channels may be re-subscribed now" to false), d.said)
-    }
-
-    @Test
-    fun aDeviceWithNoDistroResubscribesAtOnceWithNoPull() = runBlocking {
-        val d = Device("a", "b")
-        d.start(hasDistro = false) { fail("no distro: no pull"); RfedDistroClient.PullOutcome(0, null) }
-        assertEquals(listOf("/rfed/subscribe #a", "/rfed/subscribe #b"), d.wire)
-        assertTrue(d.said.isEmpty())
-    }
-
-    @Test
-    fun aPullWithNoAnswerStillLetsTheReSubscriptionGoAndSaysSo() = runBlocking {
-        // No interface: the round gets no link inside its 5 s. Its outcome is known, so the channels go now.
-        val d = Device("a")
-        d.start(hasDistro = true) { RfedDistroClient.PullOutcome(0, DistroPullRounds.noAnswer(stoppedSince = false)) }
-        assertEquals(listOf("/rfed/subscribe #a"), d.wire)
-        assertEquals(
-            listOf(
-                "Distro pull before re-subscribing stopped after 0 blob(s): no answer from RFed (no link inside 5 s, " +
-                    "or the request went unanswered); persisted channels may be re-subscribed now; a sibling's leave still " +
-                    "queued at RFed, if any, is applied when a later pull brings it" to true,
+    fun theHellosRunAppliesTheDistroQueueBeforeAnyChannelIsSubscribedAgain() {
+        val hello = src("service/RfedHello.kt")
+        val run = hello.substringAfter("private suspend fun run(").substringBefore("    /**")
+        assertTrue(
+            "the Distro's registration and queue first, then the relays and LXMF, then the channels, reckoned again after the queue",
+            ordered(
+                run,
+                "val first = after(app, node, home, hello) ?: return",
+                "RfedDistroClient.atHello(app, node, listed, first.unregisterDistros)",
+                "if (first.pullDistros) {",
+                "RfedDistroClient.pull(app)",
+                "RfedNotifyRegistrar.atHello(app, node, first.registerRelays, first.unregisterRelays)",
+                "PropagationSync.runOnce(app)",
+                "val now = after(app, node, home, hello) ?: return",
+                "for (channel in now.unsubscribe) app.rfedChannelClient.unsubscribeListed(channel, node)",
+                "for ((channel, _) in now.subscribe) app.rfedChannelClient.subscribeListed(channel, node)",
+                "app.rfedChannelClient.pullListed(channel)",
             ),
-            d.said,
         )
+        assertFalse("no channel is subscribed before the Distro's queue", run.substringBefore("RfedDistroClient.pull(app)").contains("subscribeListed("))
+        // The differences are this device's channels now against the hello's list (app-links
+        // rfed_app::after_hello): a channel a sibling's leave took off this device is not
+        // among them, so it is never subscribed again.
+        val after = hello.substringAfter("private suspend fun after(").substringBefore("    /**")
+        assertTrue(after.contains(".put(\"channels\", app.rfedChannelClient.registrations(node))"))
+        assertTrue(after.contains("RfedProtocol.afterHello(own, hello)"))
     }
 
     @Test
-    fun aPullThatThrowsStillLetsTheReSubscriptionGoAndSaysSo() = runBlocking {
-        val d = Device("a")
-        d.start(hasDistro = true) { throw IllegalStateException("boom") }
-        assertEquals(listOf("/rfed/subscribe #a"), d.wire)
-        assertEquals(1, d.said.size)
-        assertTrue(d.said[0].first.startsWith("Distro pull before re-subscribing threw (boom): persisted channels may be re-subscribed now"))
-        assertTrue(d.said[0].second)
-    }
-
-    @Test
-    fun aPullStoppedAtItsRoundCapSaysTheRestWaits() = runBlocking {
-        val d = Device("a")
-        d.start(hasDistro = true) { RfedDistroClient.PullOutcome(24, null, morePending = true) }
-        assertEquals(listOf("/rfed/subscribe #a"), d.wire)
-        assertEquals(
-            "Distro pull before re-subscribing applied 24 blob(s) and stopped at its round cap with more pending: " +
-                "persisted channels may be re-subscribed now; the rest is applied when a later pull brings it",
-            d.said.single().first,
+    fun aHelloWaitsForTheStackAndRunsOneAtATimeOnANode() {
+        // The registrations a run compares with are the stack's.
+        val hello = src("service/RfedHello.kt")
+        val take = hello.substringAfter("fun take(app: RetichatApp, node: String, answer: JSONObject) {").substringBefore("    /**")
+        assertTrue(ordered(take, "if (!StackRuntime.isReady || node in running) {", "waiting[node] = answer"))
+        assertTrue(
+            "a hello accepted during a run is run after it, on the node's held link",
+            ordered(take, "RfedLink.holding(node) { run(app, node, hello) }", "val more = waiting.remove(node)"),
         )
+        assertTrue(hello.substringAfter("fun onStackReady(app: RetichatApp) {").substringBefore("    /**").contains("take(app, node, answer)"))
+        val start = src("service/StackRuntime.kt").substringAfter("private suspend fun startIfNeeded(")
+        assertTrue("the answers that waited run once the start has finished", ordered(start, "isReady = ok", "deferred.complete(ok)", "RfedHello.onStackReady(app)"))
     }
 
     @Test
-    fun aRestartUnderTheStartsPullEndsThatStartAndTheRestartedStacksStartReSubscribes() = runBlocking {
-        // Review of 0670af8: a Settings restart (StackRuntime.restart) cancelled the start's
-        // round, and the old start then re-subscribed every channel on the NEW stack, racing
-        // that stack's own pull: #b, left on a sibling, could be subscribed before the leave.
-        var stops = 0L
-        val d = Device("a", "b")
-        val first = stops
-        d.start(hasDistro = true, stopped = { stops != first }) {
-            stops++ // shutdownNow counts the stop first; the round then comes back cancelled
-            RfedDistroClient.PullOutcome(0, DistroPullRounds.noAnswer(stoppedSince = true))
-        }
-        assertTrue("the superseded start subscribes nothing", d.wire.isEmpty())
-        assertEquals(
-            listOf(
-                "Distro pull before re-subscribing ended with the stack stopped under it (StackRuntime.restart) after 0 blob(s): " +
-                    "this start re-subscribes nothing; the stack's next start runs its own distro pull before its re-subscription" to false,
+    fun aRunThatThrowsNeverLeavesTheNodeMarkedRunning() {
+        // A run that died with its node in `running` would park every later hello there
+        // and hold every collection (RfedHello.collect waits for the run's end). An Error
+        // counts as well: a stale .so throws UnsatisfiedLinkError (10-19).
+        val take = src("service/RfedHello.kt")
+            .substringAfter("fun take(app: RetichatApp, node: String, answer: JSONObject) {").substringBefore("    /**")
+        assertTrue(
+            "an error in a run is said, cancellation passes, and the next hello still runs",
+            ordered(
+                take, "RfedLink.holding(node) { run(app, node, hello) }", "catch (e: CancellationException)", "throw e",
+                "catch (e: Throwable)", "Log.e(", "val more = waiting.remove(node)",
             ),
-            d.said,
         )
-        // The restarted stack's start: its own pull applies the leave, then the rest is subscribed.
-        val second = stops
-        d.start(hasDistro = true, stopped = { stops != second }) { d.pullApplyingLeaveOfB() }
-        assertEquals(listOf("/rfed/pull", "/rfed/unsubscribe #b", "/rfed/subscribe #a"), d.wire)
-    }
-
-    @Test
-    fun aPullThatThrowsUnderARestartEndsTheStartToo() = runBlocking {
-        var stops = 0L
-        val d = Device("a")
-        d.start(hasDistro = true, stopped = { stops != 0L }) { stops++; throw IllegalStateException("link closed") }
-        assertTrue(d.wire.isEmpty())
-        assertEquals(
-            "Distro pull before re-subscribing ended with the stack stopped under it (StackRuntime.restart): " +
-                "this start re-subscribes nothing; the stack's next start runs its own distro pull before its re-subscription",
-            d.said.single().first,
+        assertTrue(
+            "a run cut short takes its node out of running and ends the waits for it",
+            ordered(take, "} finally {", "if (!finished)", "running.remove(node)", "runEnded.remove(node)", "it.complete(Unit)"),
         )
     }
 
     @Test
-    fun anErrorFromThePullIsAnOutcomeTooNotASilentEndOfTheStart() = runBlocking {
-        // Review of 0670af8: only Exception was caught, so an Error (an OutOfMemoryError on a
-        // large page, a LinkageError from the native unwrap) skipped both the push
-        // re-registration and the re-subscription; the runCatching calls it replaced caught it.
-        val d = Device("a")
-        d.start(hasDistro = true) { throw LinkageError("unwrap") }
-        assertEquals(listOf("/rfed/subscribe #a"), d.wire)
-        assertTrue(d.said.single().first.startsWith("Distro pull before re-subscribing threw (unwrap): persisted channels may be re-subscribed now"))
-        assertTrue(d.said.single().second)
+    fun theStartHoldsTheChannelsLinksAndSendsNothingPerChannel() {
+        // §4.1: the node keeps a subscription; "it is not sent again at a start".
+        val runtime = src("service/StackRuntime.kt")
+        assertFalse(runtime.contains("DistroFirst.thenResubscribe("))
+        assertFalse(runtime.contains("reregisterChannelPushOnStart("))
+        assertEquals(1, Regex("scheduleResubscribeOnRfedChannelActive\\(").findAll(runtime).count())
+        assertTrue(runtime.contains(
+            "// // NEVER REMOVE EVER — see DESIGN_PRINCIPLES.md §1\n" +
+                "            runCatching { app.rfedChannelClient.scheduleResubscribeOnRfedChannelActive(superseded = stopped) }",
+        ))
+        val channels = src("service/RfedChannelClient.kt")
+        val body = channels.substringAfter("suspend fun scheduleResubscribeOnRfedChannelActive(").substringBefore("    /**")
+        assertTrue("a stop under the start ends it", body.contains("if (StackRuntime.identityHandle == 0L || superseded()) return@withContext"))
+        assertTrue(body.contains("Log.i(TAG, \"No persisted channels at this start\")"))
+        assertTrue(body.contains("persisted channel(s) on \${nodes.size} node(s): each hello brings them in step"))
+        assertTrue(body.contains("reconfigureChannelStreams()"))
+        assertFalse("nothing is subscribed per channel", body.contains("subscribeOnServer("))
+    }
+
+    @Test
+    fun overASlowRouteTheHelloComesWithTheNextLinkOpenedOrAWake() {
+        // DESIGN_PRINCIPLES §1, "LoRa connections" (2026-11-13): a phone on Bluetooth to an RTNode
+        // and LoRa waited 5 s here for RFed and re-subscribed no channel in the whole run. Now
+        // nothing waits: over a slow route the links are not held (RfedLink.holdsNoLink), a link
+        // opened for a request says the hello on it, and a wake asks for it (RfedHello.collect).
+        val channels = src("service/RfedChannelClient.kt")
+        val reconfigure = channels.substringAfter("private suspend fun reconfigureChannelStreams()").substringBefore("    // ──")
+        assertTrue(ordered(reconfigure, "if (RfedLink.holdsNoLink(node)) continue", "RfedLink.ensure(app, node)"))
+        assertFalse("no 5 s wait for RFed at the start", channels.contains("waitForRfedReachable(timeoutMs = 5_000L)"))
+        val ensure = src("service/RfedLink.kt").substringAfter("suspend fun ensure(").substringBefore("    /**")
+        assertTrue("every new link says the hello", ensure.contains("RfedProtocol.setHello(dest, active = true, since = null)"))
+        val hello = src("service/RfedHello.kt")
+        val collect = hello.substringAfter("suspend fun collect(app: RetichatApp, nodeHex: String) {").substringBefore("    private fun done(")
+        assertTrue(
+            "a wake says it again on a link that is up, or opens one",
+            ordered(collect, "RfedLink.isActive(node) -> if (!RfedProtocol.helloAgain(dest)) done(node)", "RfedLink.ensure(app, node) == null -> done(node)"),
+        )
+        val run = hello.substringAfter("private suspend fun run(").substringBefore("    /**")
+        assertTrue("over a slow route only the channels with push on are pulled", run.contains("if (slow && !UserPreferences.isChannelPushEnabled(app, channel)) continue"))
     }
 
     @Test
@@ -186,17 +175,6 @@ class DistroFirstResubscribeTest {
     }
 
     @Test
-    fun cancellationIsNotAnOutcomeAndSubscribesNothing() = runBlocking {
-        val d = Device("a")
-        try {
-            d.start(hasDistro = true) { throw CancellationException("scope gone") }
-            fail("cancellation must propagate")
-        } catch (_: CancellationException) {
-        }
-        assertTrue(d.wire.isEmpty())
-    }
-
-    @Test
     fun aRoundWithNoAnswerIsSaidAsNoAnswerOrAsTheRestartsCancellationNeverAsAFailure() {
         assertEquals("no answer from RFed (no link inside 5 s, or the request went unanswered)", DistroPullRounds.noAnswer(false))
         assertEquals(
@@ -213,66 +191,15 @@ class DistroFirstResubscribeTest {
     }
 
     @Test
-    fun theStacksStartWiresTheGateAroundBothThePushReRegistrationAndTheReSubscription() {
-        val runtime = src("service/StackRuntime.kt")
-        val gate = runtime.indexOf("DistroFirst.thenResubscribe(")
-        assertTrue(gate >= 0)
-        val block = runtime.substring(gate, runtime.indexOf("val hashHex = selfDestHash", gate))
-        assertTrue(block.contains("hasDistro = DistroManager.hasDistro"))
-        assertTrue(block.contains("pull = { RfedDistroClient.pullOutcome(app) }"))
-        assertTrue("a stop under the start ends it (review of 0670af8)", block.contains("stopped = stopped,"))
-        val pull = block.indexOf("pull = {")
-        assertTrue("push registration waits for the pull", block.indexOf("reregisterChannelPushOnStart()") > pull)
-        assertTrue("the re-subscription waits for the pull", block.indexOf("scheduleResubscribeOnRfedChannelActive(superseded = stopped)") > pull)
-        assertTrue(block.contains("// NEVER REMOVE EVER — see DESIGN_PRINCIPLES.md §1"))
-        // The start's stop count is read before the gate is launched, under initLock (bootstrap).
-        val before = runtime.substring(runtime.lastIndexOf("app.applicationScope.launch(Dispatchers.IO)", gate) - 200, gate)
-        assertTrue(before.contains("val stopsAtStart = stops"))
-        assertTrue(before.contains("val stopped = { stops != stopsAtStart }"))
-        // Nothing else re-subscribes at start, outside the gate.
-        assertEquals(1, Regex("scheduleResubscribeOnRfedChannelActive\\(").findAll(runtime).count())
-        assertEquals(1, Regex("reregisterChannelPushOnStart\\(\\)").findAll(runtime).count())
-    }
-
-    @Test
-    fun pullsRunOneAtATimeSoTheStartsPullCannotComeBackEmptyBesideAWakesPull() {
+    fun pullsRunOneAtATimeSoNoPullComesBackEmptyBesideAnother() {
+        // RFed drains each page as it serves it: a hello's pull and the foreground's at
+        // once would split the queue between them.
         val client = src("service/RfedDistroClient.kt")
         val body = client.substring(client.indexOf("suspend fun pullOutcome("), client.indexOf("suspend fun handleBlob("))
         val lock = body.indexOf("pullLock.withLock {")
         assertTrue(lock >= 0)
         assertTrue("every round, and the handling of its blobs, is inside the lock", body.indexOf("DistroPullRounds.drain(") > lock)
         assertTrue(client.contains("suspend fun pull(context: Context): Int = pullOutcome(context).blobs"))
-    }
-
-    @Test
-    fun everyReturnOfTheReSubscriptionIsSaidNotSilent() {
-        // The gate's line only lets the re-subscription run (review of 0670af8: it read
-        // "re-subscribing persisted channels" and the function could then return without a word).
-        val channels = src("service/RfedChannelClient.kt")
-        val body = channels.substring(
-            channels.indexOf("suspend fun scheduleResubscribeOnRfedChannelActive("),
-            channels.indexOf("suspend fun resubscribePersistedChannels()"),
-        )
-        assertTrue(body.contains("Log.w(TAG, \"RFed node not reachable within 5 s: \${channels.size} persisted channel(s) not re-subscribed at this start\")"))
-        assertTrue(body.contains("Log.w(TAG, \"Persisted channels not re-subscribed at this start: the stack is not running\")"))
-        assertTrue(body.contains("Log.i(TAG, \"No persisted channels to re-subscribe at this start\")"))
-        assertEquals("both checks of the once-per-process flag say it", 2, Regex("Log\\.i\\(TAG, ALREADY_RESUBSCRIBED\\)").findAll(body).count())
-        assertTrue(body.contains("The stack was stopped while this start waited for RFed: \${channels.size} persisted channel(s) not re-subscribed by it"))
-        assertFalse(body.contains("waitForRfedReachable(timeoutMs = 5_000L)) return@withContext"))
-        assertFalse("no bare return: each is said", Regex("\\) return@withContext\\s*\\n").containsMatchIn(body))
-        // A stop while it waited for RFed: the restarted stack's start re-subscribes, not this one.
-        assertTrue(body.indexOf("if (superseded())") > body.indexOf("waitForRfedReachable("))
-        assertTrue(body.indexOf("if (superseded())") < body.indexOf("didResubscribeOnActive = true"))
-        assertEquals(
-            "The persisted channels' re-subscription ran already in this process: it does not run again at this start",
-            RfedChannelClient.ALREADY_RESUBSCRIBED,
-        )
-        // One line per channel under "Re-subscribing to N": a hash that cannot be used is said.
-        val loop = channels.substring(channels.indexOf("suspend fun resubscribePersistedChannels()"), channels.indexOf("private suspend fun reconfigureChannelStreams("))
-        assertFalse(loop.contains("hexToBytes(channel.id) ?: continue"))
-        assertFalse(loop.contains("legacyChannelDest(channel.rfedNodeIdentityHashHex) ?: continue"))
-        assertTrue(loop.contains("Re-subscribe failed for '\${channel.channelName}': its stored channel hash is not hex"))
-        assertTrue(loop.contains("Re-subscribe failed for '\${channel.channelName}': its stored RFed node identity hash is not 32 hex characters"))
     }
 
     @Test
@@ -289,62 +216,19 @@ class DistroFirstResubscribeTest {
 
     @Test
     fun noAnswerToTheAnnounceIsNeverCalledARefusal() {
-        assertEquals("RFed did not answer the pre-signed announce", DistroCodec.notAYes("pre-signed announce", null))
-        assertEquals(
-            "RFed refused the pre-signed announce (it answered false)",
-            DistroCodec.notAYes("pre-signed announce", byteArrayOf(0xc2.toByte())),
-        )
-        assertEquals(
-            "RFed refused the pre-signed announce (it answered nil)",
-            DistroCodec.notAYes("pre-signed announce", byteArrayOf(0xc0.toByte())),
-        )
-        assertEquals(
-            "RFed refused the pre-signed announce (it answered 2 byte(s): 91c2)",
-            DistroCodec.notAYes("pre-signed announce", byteArrayOf(0x91.toByte(), 0xc2.toByte())),
-        )
-        assertEquals(
-            "RFed refused the pre-signed announce (it answered 0 byte(s): )",
-            DistroCodec.notAYes("pre-signed announce", ByteArray(0)),
-        )
-        assertEquals("17 byte(s): 000102030405060708090a0b0c0d0e0f…", DistroCodec.describeAnswer(ByteArray(17) { it.toByte() }))
-        assertEquals("RFed did not answer the registration", DistroCodec.notAYes("registration", null))
+        // RFed-spec-next RFed.md §3.3: an answer is [true] or [false, reason], read by
+        // app-links (RfedProtocol.accepted); no answer is said as no answer.
+        assertTrue(src("service/RfedProtocol.kt").contains("if (answer == null) return JSONObject().put(\"ok\", false).put(\"reason\", \"no answer\")"))
         val client = src("service/RfedDistroClient.kt")
         assertFalse("until 2026-10-10 no answer read \"refused (resp=null bytes)\"", client.contains("resp=\${resp?.size} bytes"))
         assertFalse(client.contains("fail(if (resp == null) \"RFed link not reachable\""))
         val announce = client.substring(client.indexOf("private suspend fun publishAnnounce("), client.indexOf("suspend fun unregister("))
-        assertTrue(announce.contains("val said = DistroCodec.notAYes(\"pre-signed announce\", resp)"))
-        assertTrue(announce.contains("Log.w(TAG, said)"))
-        assertTrue(client.contains("return@withContext fail(DistroCodec.notAYes(\"registration\", resp))"))
-    }
-
-    @Test
-    fun overASlowRouteTheStartOwesTheReSubscriptionToTheNextLinkUp() {
-        // DESIGN_PRINCIPLES §1, "LoRa connections" (2026-11-13): a phone on Bluetooth to an RTNode
-        // and LoRa waited 5 s here for RFed and re-subscribed no channel in the whole run.
-        val channels = src("service/RfedChannelClient.kt")
-        val body = channels.substring(
-            channels.indexOf("suspend fun scheduleResubscribeOnRfedChannelActive("),
-            channels.indexOf("suspend fun resubscribePersistedChannels()"),
-        )
-        val slow = body.indexOf("if (ConnectionStateManager.rfedRouteIsSlow(appContext)) {")
-        val owed = body.indexOf("resubscribeOwed.set(true)")
-        val reachable = body.indexOf("if (!ConnectionStateManager.rfedReachableNow()) {")
-        val taken = body.indexOf("if (!resubscribeOwed.compareAndSet(true, false)) {")
-        val fast = body.indexOf("} else if (!ConnectionStateManager.waitForRfedReachable(timeoutMs = 5_000L)) {")
-        assertTrue(
-            "the slow branch owes the re-subscription, then checks RFed, then takes it; a fast route keeps its 5 s",
-            slow >= 0 && slow < owed && owed < reachable && reachable < taken && taken < fast,
-        )
-        assertTrue(body.contains("RFed not reachable yet over a slow route: \${channels.size} persisted channel(s) re-subscribed when the rfed.link comes up"))
-        assertTrue(body.contains("The rfed.link came up while this start checked RFed: its ACTIVE edge re-subscribes the \${channels.size} persisted channel(s)"))
-        // The rfed.link's ACTIVE edge takes what is owed and runs it through the start's distro-first gate.
-        val edge = channels.substring(channels.indexOf("fun onRfedLinkActive() {"), channels.indexOf("private suspend fun releaseQueuedPosts()"))
-        assertTrue(edge.contains("if (resubscribeOwed.compareAndSet(true, false)) {\n            scope.launch(Dispatchers.IO) { resubscribeOwedOnLinkActive() }"))
-        assertTrue(edge.contains("DistroFirst.thenResubscribe(") && edge.contains("pull = { RfedDistroClient.pullOutcome(appContext) },"))
-        assertTrue("once per process", edge.indexOf("if (didResubscribeOnActive) {") < edge.indexOf("resubscribePersistedChannels()"))
-        // Slow means not measured fast, as for the requests (slowRouteSend).
-        val csm = src("service/ConnectionStateManager.kt")
-        assertTrue(csm.contains("return RetichatBridge.appLinkRouteSpeed(dest) != RetichatBridge.RouteSpeed.FAST"))
-        assertTrue(csm.contains("fun rfedReachableNow(): Boolean = rfedNodeLinkStatusRuntime() == RetichatBridge.AppLinkStatus.ACTIVE"))
+        assertTrue(ordered(
+            announce,
+            "val (ok, reason) = RfedProtocol.accepted(\"/distro/announce\", resp)",
+            "val said = \"Distro announce: \${reason ?: \"no answer\"}\"",
+            "Log.w(TAG, said)",
+        ))
+        assertTrue(client.contains("return@withContext fail(\"registration: \${reason ?: \"no answer\"}\")"))
     }
 }

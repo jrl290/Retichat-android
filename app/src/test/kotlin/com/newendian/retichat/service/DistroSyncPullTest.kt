@@ -16,12 +16,15 @@ class DistroSyncPullTest {
 
     @Test
     fun aWakePullsTheDistroQueueThenThePropagationNodeBeforeAnyChannel() {
-        // James, 2026-11-05: "distro and propagation should be first".
-        val worker = src("service/WakeWorker.kt")
-        val distro = worker.indexOf("RfedDistroClient.pull(applicationContext)")
-        val channels = worker.indexOf("pullDeferred(channel)")
-        val propagation = worker.indexOf("PropagationSync.runOnce(applicationContext, requireFreshTransport = true)")
-        assertTrue("the wake must pull the distro queue", distro >= 0)
+        // James, 2026-11-05: "distro and propagation should be first". A wake
+        // collects through the home node's hello (RFed-spec-next RFed.md §3.2),
+        // whose run pulls what its answer says waits, in that order.
+        assertTrue("the wake collects through the hello", src("service/WakeWorker.kt").contains("RfedHello.collect(app, home)"))
+        val run = src("service/RfedHello.kt").substringAfter("private suspend fun run(")
+        val distro = run.indexOf("RfedDistroClient.pull(app)")
+        val propagation = run.indexOf("PropagationSync.runOnce(app)")
+        val channels = run.indexOf("app.rfedChannelClient.pullListed(channel)")
+        assertTrue("the hello's run must pull the distro queue", distro >= 0)
         assertTrue("the distro pull goes before the propagation pull", distro < propagation)
         assertTrue("the per-channel pulls come after both", propagation < channels)
     }

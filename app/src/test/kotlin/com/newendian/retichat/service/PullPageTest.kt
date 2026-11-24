@@ -15,7 +15,9 @@ import java.io.File
  * out of RfedDistroClient.handleBlob, out of the pull loop and out of an
  * unguarded launch, killing the app, and RFed had already drained the page,
  * so the blobs after it were lost. A stranger who knows a distro's address
- * could do it to every Android device of the distro, again and again.
+ * could do it to every Android device of the distro, again and again. The
+ * page is `/distro/pull`'s now (RFed-spec-next RFed.md §5.4), read by
+ * app-links, and RFed still drains it as it serves it.
  *
  * The handler below makes handleBlob's two required reads, `getString
  * ("source_hash")` and `getDouble("timestamp")`, on unwrap JSON. org.json is
@@ -34,21 +36,19 @@ class PullPageTest {
     private val malformed = unwrapJson("d8939c64bc3b5589e5119035addb7486", "null").toByteArray()
     private val good2 = unwrapJson("0123456789abcdef0123456789abcdef", "1790000001.25").toByteArray()
 
-    /** msgpack `[[[bin hash, bin blob], ...], more]`, as RFed encode_pull_response writes it. */
-    private fun pullResponse(blobs: List<ByteArray>, more: Boolean): ByteArray {
-        fun bin(b: ByteArray): ByteArray {
-            require(b.size <= 0xff)
-            return byteArrayOf(0xc4.toByte(), b.size.toByte()) + b
-        }
-        var out = byteArrayOf(0x92.toByte(), (0x90 + blobs.size).toByte())
-        for (blob in blobs) out += byteArrayOf(0x92.toByte()) + bin(distroHash) + bin(blob)
-        return out + byteArrayOf(if (more) 0xc3.toByte() else 0xc2.toByte())
-    }
+    /**
+     * A `/distro/pull` page's items as app-links reads them (RFed-spec-next RFed.md
+     * §5.4: `[true, [message, ...], more]`, RfedProtocol.page): each message from its
+     * Distro Address, `dest(16) | ...`, paired with its first 16 bytes as pullOutcome
+     * pairs them. Here the rest is the unwrap JSON the handler below reads.
+     */
+    private fun pageItems(blobs: List<ByteArray>): List<Pair<ByteArray, ByteArray>> =
+        blobs.map { distroHash + it }.map { it.copyOfRange(0, minOf(16, it.size)) to it }
 
     /** handleBlob's required reads: a missing or wrong-typed field throws. */
     private fun readRequired(blob: ByteArray): String {
         @Suppress("UNCHECKED_CAST")
-        val o = MiniJson.parse(String(blob, Charsets.UTF_8)) as Map<String, Any?>
+        val o = MiniJson.parse(String(blob, 16, blob.size - 16, Charsets.UTF_8)) as Map<String, Any?>
         val source = o["source_hash"] as String
         val timestamp = (o["timestamp"] as Number).toDouble()
         return "$source@$timestamp"
@@ -56,9 +56,8 @@ class PullPageTest {
 
     @Test
     fun aMalformedBlobCostsItselfOnlyAndThePageGoesOn() = runBlocking {
-        val (pairs, more) = DistroCodec.decodePullResponse(pullResponse(listOf(good1, malformed, good2), more = false))!!
+        val pairs = pageItems(listOf(good1, malformed, good2))
         assertEquals(3, pairs.size)
-        assertFalse(more)
 
         val handled = mutableListOf<String>()
         val dropped = mutableListOf<Pair<String, Exception>>()
@@ -73,7 +72,7 @@ class PullPageTest {
             handled,
         )
         assertEquals(1, dropped.size)
-        assertEquals(PullPage.blobId(malformed), dropped[0].first)
+        assertEquals(PullPage.blobId(distroHash + malformed), dropped[0].first)
         assertEquals(16, dropped[0].first.length)
     }
 
@@ -124,24 +123,21 @@ class PullPageTest {
     fun theScopesThatHandleReceivedContentLogWhatEscapes() {
         for ((path, decl) in listOf(
             "service/RfedDistroClient.kt" to "private val scope = CoroutineScope(",
+            // A fresh link's ACTIVE edge and its hello's answer (RFed-spec-next RFed.md §3.1).
             "service/RfedLink.kt" to "private val scope = CoroutineScope(",
+            // What follows the hello: the Distro's queue, LXMF and the channels pulled (§3.2).
+            "service/RfedHello.kt" to "private val scope = CoroutineScope(",
             // The repository's and the channel client's scope.
             "RetichatApp.kt" to "val applicationScope = CoroutineScope(",
         )) {
             val line = src(path).substringAfter(decl, "").substringBefore("\n")
             assertTrue("$path: $decl has no handler", line.contains("logEscapedExceptions(TAG)"))
         }
-        // rfed.link's ACTIVE edge: both stream opens (and the pull after the
-        // propagation one) and the channel pull, each guarded, a cancellation
-        // passed on.
+        // rfed.link's ACTIVE edge and the hello's answer run on those scopes.
         val link = src("service/RfedLink.kt")
-        val bind = between(link, "private suspend fun bind(", "    /**") +
-            between(link, "private suspend fun bindPushes(", "    /**")
-        assertTrue(bind.contains("PropagationStream.onLinkActive(app, node)"))
-        assertTrue(bind.contains("sendChannelStreamConfigForNode(node)"))
-        assertTrue(bind.contains("pullDeferredForNode(node)"))
-        assertEquals(3, Regex("""catch \(e: CancellationException\) \{\s*throw e""").findAll(bind).count())
-        assertEquals(3, Regex("""catch \(e: Exception\) \{""").findAll(bind).count())
-        assertTrue(src("service/PropagationStream.kt").contains("suspend fun onLinkActive(app: RetichatApp, nodeHex: String) {\n        val current = session ?: return\n        if (current.nodeHex != nodeHex.lowercase()) return\n        sendOpen(app, current)"))
+        val ensure = between(link, "suspend fun ensure(", "    /**")
+        assertTrue(ensure.contains("scope.launch { helloAnswered(app, node, json) }"))
+        assertTrue(ensure.contains("scope.launch { onActive(app, node) }"))
+        assertTrue(between(src("service/RfedHello.kt"), "fun take(", "    /**").contains("scope.launch {"))
     }
 }

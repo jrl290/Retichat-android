@@ -10,8 +10,8 @@ import java.io.File
 
 /**
  * WakeWorker (U4): one release for its one acquire on every path, the
- * budget running out included; one worker at a time; and no
- * getForegroundInfo needed at the minSdk the app ships.
+ * budget running out included; one worker at a time; the push's wake opened
+ * with the alias; and no getForegroundInfo needed at the minSdk the app ships.
  */
 class WakeWorkerTest {
     private class Counts {
@@ -118,15 +118,49 @@ class WakeWorkerTest {
     @Test
     fun wakesAreUniqueWorkKeptWhileOneIsPending() {
         val worker = File("src/main/kotlin/com/newendian/retichat/service/WakeWorker.kt").readText()
-        val enqueue = worker.substringAfter("fun enqueue(context: Context) {").substringBefore("\n        }")
+        val signature = "fun enqueue(context: Context, wake: String? = null) {"
+        assertTrue(worker.contains(signature))
+        val enqueue = worker.substringAfter(signature).substringBefore("\n        }")
         assertTrue(enqueue.contains(".enqueueUniqueWork(UNIQUE_WORK_NAME, ExistingWorkPolicy.KEEP, req)"))
         assertFalse(enqueue.contains(".enqueue(req)"))
+        // The push's wake rides in the work's input (RFed-spec-next RFed.md §6.4: `data.wake`).
+        assertTrue(enqueue.contains("if (wake != null) setInputData(androidx.work.Data.Builder().putString(KEY_WAKE, wake).build())"))
         // Every wake goes through enqueue().
         val sources = listOf(File("src/main"), File("src/debug"))
             .flatMap { dir -> dir.walkTopDown().filter { it.isFile && it.extension == "kt" }.toList() }
             .filter { it.readText().contains("OneTimeWorkRequestBuilder<WakeWorker>") }
             .map { it.name }.toList()
         assertEquals(listOf("WakeWorker.kt"), sources)
+    }
+
+    /**
+     * RFed-spec-next RFed.md §6.3, §6.4: an FCM push carries the wake,
+     * encrypted to this device's alias; the worker opens it with the alias,
+     * acts on none that names a node this device does not use, and then
+     * collects through the home node's hello (§3.2). The worker needs the
+     * Android runtime and the JNI, so this is checked in the source.
+     */
+    @Test
+    fun aPushsWakeIsOpenedWithTheAliasAndActedOnOnlyWhenItNamesHome() {
+        val fcm = File("src/main/kotlin/com/newendian/retichat/service/RetichatFcmService.kt").readText()
+        assertTrue(fcm.contains("WakeWorker.enqueue(applicationContext, remoteMessage.data[\"wake\"])"))
+        val worker = File("src/main/kotlin/com/newendian/retichat/service/WakeWorker.kt").readText()
+        val doWork = worker.substringAfter("override suspend fun doWork(): Result {")
+        var from = 0
+        for (step in listOf(
+            "inputData.getString(KEY_WAKE)",
+            "val alias = RfedNotifyRegistrar.aliasHandle",
+            "val homes = listOfNotNull(RfedLink.destHash(home))",
+            "RfedProtocol.openWake(alias, encrypted, homes)",
+            "MeshWake.parse(it)",
+            "!wake.namesHome -> {",
+            "return@wake",
+            "RfedHello.collect(app, home)",
+        )) {
+            val at = doWork.indexOf(step, from)
+            assertTrue("\"$step\" in order", at >= 0)
+            from = at + step.length
+        }
     }
 
     /**

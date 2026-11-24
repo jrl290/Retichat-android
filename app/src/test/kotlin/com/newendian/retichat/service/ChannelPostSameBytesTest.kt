@@ -73,7 +73,9 @@ class ChannelPostSameBytesTest {
         assertEquals(2, calls(client, "trySend"))
         assertEquals(2, Regex(Regex.escape("trySend(liveChannel, packed,")).findAll(post).count())
         // An attempt neither packs nor signs: its timestamp and bytes are the packed post's,
-        // and only the stamp after them is computed, at the channel's stamp cost now.
+        // and only the stamp over them is computed, at the node's cost now (RFed-spec-next
+        // RFed.md §4.2: its announce, or a VIP's own from its hello). The request
+        // `[channel, post, stamp]` is app-links' (RfedProtocol.request).
         val attempt = body("trySend")
         assertFalse(attempt.contains("channelLxmPack"))
         assertFalse(attempt.contains("packPost("))
@@ -81,9 +83,11 @@ class ChannelPostSameBytesTest {
             attempt,
             "val tsMs = packed.tsMs",
             "val wirePayload = packed.wirePayload",
-            "val cost = channel.stampCost ?: 0",
-            "RetichatBridge.channelComputeStamp(wirePayload, cost)",
-            "wirePayload + stamp",
+            "val channelPart = wirePayload.copyOfRange(0, 16)",
+            "val postPart = wirePayload.copyOfRange(16, wirePayload.size)",
+            "val cost = RfedLink.postCost(rfedNode) ?: 0",
+            "RfedProtocol.postStamp(channelPart, postPart, maxOf(0, cost))",
+            "\"path\" to \"/channel/publish\", \"channel\" to channelPart.toHex(), \"post\" to postPart.toHex(),",
             "val canonicalId = canonicalMessageId(postingHex, tsMs)",
         )
         // A post that cannot be packed is failed at once: no attempt.
@@ -116,12 +120,15 @@ class ChannelPostSameBytesTest {
             "SendOutcome.UNANSWERED -> holdPost(optimisticId, liveChannel, packed, postingHex, postName)",
             "ChannelMessageEntity.SEND_STATE_FAILED",
         )
-        // Unanswered when rfed's answer did not come; refused only when it came.
+        // Unanswered when rfed's answer did not come; refused only when it came (§4.2:
+        // [true], or [false, reason]; a stamp_invalid asks for the node's announce first).
         val attempt = body("trySend")
         inOrder(
             attempt,
-            "val answer = RfedLink.request(app, rfedNode, \"/channel/publish\", msgpackBin(finalPayload))",
-            "val refusal = publishRefusal(answer)",
+            "val answer = RfedLink.request(app, rfedNode, \"/channel/publish\", finalPayload)",
+            "val (accepted, reason) = RfedProtocol.accepted(\"/channel/publish\", answer)",
+            "if (reason == \"stamp_invalid\") RfedLink.askForAnnounce(rfedNode)",
+            "val refusal = if (accepted) null else (reason ?: \"no answer\")",
             "if (refusal != null) {",
             "if (answer == null) {",
             "return@withContext SendOutcome.UNANSWERED",
