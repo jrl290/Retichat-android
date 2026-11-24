@@ -83,10 +83,11 @@ fn flag_callback(env: &JNIEnv, callback: &JObject) -> Result<Arc<dyn Fn(bool) + 
 /// The router's propagation carrier to the node whose identity hash is
 /// `node_identity`, on the held link to its `rfed.link`, in the terms of
 /// LXMF-rust's hook (the iOS binding has the same).
-pub fn rfed_carrier(node_identity: &[u8]) -> PropagationCarrier {
+pub fn rfed_carrier(node_identity: &[u8], stamp_cost: u32) -> PropagationCarrier {
     let node_link = rfed::link_address(node_identity);
     PropagationCarrier {
         node: rfed::propagation_address(node_identity).to_vec(),
+        stamp_cost,
         upload: Arc::new(move |pdata: Vec<u8>, done: UploadDone| {
             rfed::carry_upload(
                 &node_link,
@@ -219,20 +220,23 @@ pub extern "system" fn Java_com_newendian_retichat_bridge_RetichatBridge_nativeR
     AppLinks::repeat_opening(&jbytes_to_vec(&env, &node_link)) as jint
 }
 
-/// `nativeRfedSetCarrier(router: Long, nodeIdentity: ByteArray?): Int`: the
-/// router's LXMF propagation on the held link to that node; null removes it.
-/// 1 when a carrier reaches a node after the call, 0 when none, -1 on error.
+/// `nativeRfedSetCarrier(router: Long, nodeIdentity: ByteArray?, stampCost: Int): Int`:
+/// the router's LXMF propagation on the held link to that node, each upload
+/// stamped at `stampCost`, the cost the node takes an upload at on the link;
+/// null removes it. 1 when a carrier reaches a node after the call, 0 when
+/// none, -1 on error.
 #[no_mangle]
 pub extern "system" fn Java_com_newendian_retichat_bridge_RetichatBridge_nativeRfedSetCarrier(
     env: JNIEnv,
     _class: JClass,
     router: jlong,
     node_identity: JByteArray,
+    stamp_cost: jint,
 ) -> jint {
     let node = if node_identity.is_null() { Vec::new() } else { jbytes_to_vec(&env, &node_identity) };
     let carrier = match node.len() {
         0 => None,
-        16 => Some(rfed_carrier(&node)),
+        16 => Some(rfed_carrier(&node, stamp_cost.max(0) as u32)),
         _ => return fail("node identity: 16 bytes wanted", -1),
     };
     match lxmf::router_set_propagation_carrier(router as u64, carrier) {
