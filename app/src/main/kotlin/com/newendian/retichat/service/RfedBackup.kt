@@ -672,7 +672,11 @@ object RfedBackup {
      */
     private fun take(app: RetichatApp, heard: JSONObject) {
         val link = heard.optString("link").lowercase()
-        if (link.isEmpty() || !named.compareAndSet(link, null)) return
+        // compareAndSet compares by identity: it is given the very string held,
+        // once its text is the same (on the M5's emulator, 2026-11-25, an equal
+        // string read from the announce never matched, and B was never taken).
+        val awaited = named.get()
+        if (link.isEmpty() || awaited != link || !named.compareAndSet(awaited, null)) return
         val node = heard.optString("node").lowercase().takeIf { it.length == 32 } ?: return
         val why = when {
             !heard.optBoolean("usable") -> "it is not of this standard (version ${heard.opt("version")})"

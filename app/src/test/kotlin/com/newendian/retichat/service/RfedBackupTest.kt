@@ -107,7 +107,9 @@ class RfedBackupTest {
         val take = member(backup, "private fun take(")
         assertTrue(ordered(
             take,
-            "if (link.isEmpty() || !named.compareAndSet(link, null)) return",
+            // compareAndSet compares by identity: the string held is the one given it.
+            "val awaited = named.get()",
+            "if (link.isEmpty() || awaited != link || !named.compareAndSet(awaited, null)) return",
             "!heard.optBoolean(\"usable\") ->",
             "!heard.optBoolean(\"backup\") ->",
             "node == home(app) ->",
