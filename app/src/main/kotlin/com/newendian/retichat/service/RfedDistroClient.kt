@@ -68,7 +68,8 @@ object RfedDistroClient {
      */
     private val groupLock = Mutex()
 
-    @Volatile private var registerInFlight = false
+    /** The nodes a registration is on its way to (home, the backup): one at a time at each. */
+    private val registerInFlight = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     @Volatile private var registeredForHandle: Long = 0L
 
     /** The stack went down: the next start registers again (the node may differ). */
@@ -79,10 +80,11 @@ object RfedDistroClient {
 
     /**
      * After a generate or an import: enrol this device under the loaded
-     * Distro at the home node, once per Distro and stack run, when the node's
-     * hello did not list it (§5.1). At a start the hello decides ([atHello]),
-     * so nothing goes before the home node's hello is in. No-op without a
-     * Distro.
+     * Distro at the node in use (home, or the backup while it is activated),
+     * once per Distro and stack run, when the node's hello did not list it
+     * (§5.1); the backup follows in step (§7.1). At a start the hello decides
+     * ([atHello]), so nothing goes before the node's hello is in. No-op
+     * without a Distro.
      */
     fun registerIfNeeded(context: Context) {
         val distro = DistroManager.identityHandle
@@ -97,31 +99,39 @@ object RfedDistroClient {
     }
 
     /**
-     * What the home node's hello says of the Distro (§3.2, list 2), brought in
-     * step: registered there, or registered now; its announce handed in when
-     * the node holds none, or a day or more after the last (§5.2); a
-     * registration under a Distro this device no longer holds removed. The
-     * pull is RfedHello's, after this.
+     * What the hello of home or of the backup says of the Distro (§3.2, list
+     * 2), brought in step: registered there, or registered now; its announce
+     * handed in when the node holds none, or a day or more after the last
+     * (§5.2); a registration under a Distro this device no longer holds
+     * removed. The backup holds the Distro as home does (§7.1). The pull is
+     * RfedHello's, after this. True when every request was accepted.
      */
-    suspend fun atHello(context: Context, node: String, listed: Map<String, Boolean>, unregister: List<String>) {
-        if (RfedLink.normal(node) != rfedNode(context)) return
+    suspend fun atHello(context: Context, node: String, listed: Map<String, Boolean>, unregister: List<String>): Boolean {
+        val at = RfedLink.normal(node)
+        if (!RfedBackup.holdsLists(context, at)) return true
+        var ok = true
         for (distroHex in unregister) {
-            val gone = unregisterAddress(context, distroHex)
-            Log.i(TAG, "the node listed a registration under ${distroHex.take(8)}, not held here: ${if (gone) "removed" else "not removed"}")
+            val gone = unregisterAddress(context, distroHex, at)
+            ok = gone && ok
+            Log.i(TAG, "${at.take(8)} listed a registration under ${distroHex.take(8)}, not held here: ${if (gone) "removed" else "not removed"}")
         }
         val distro = DistroManager.identityHandle
         val mine = DistroManager.deliveryHashHex?.lowercase()
-        if (distro == 0L || mine == null) return
-        val holdsAnnounce = listed[mine]
-        if (holdsAnnounce == null) {
-            register(context, atHello = true)
-            return
+        if (distro == 0L || mine == null) return ok
+        val holdsAnnounce = listed[mine] ?: return register(context, atHello = true, node = at) && ok
+        // The Distro's status on screen is the node in use's.
+        val inUse = at == RfedBackup.nodeInUse(context)
+        if (inUse) {
+            registeredForHandle = distro
+            _status.value = _status.value.copy(registered = true, lastError = null)
         }
-        registeredForHandle = distro
-        _status.value = _status.value.copy(registered = true, lastError = null)
-        val dayGone = System.currentTimeMillis() - UserPreferences.getDistroAnnouncedAt(context, node) >= 24 * 3600 * 1000L
-        if (!holdsAnnounce || dayGone) publishAnnounce(context, node, distro)
-        else _status.value = _status.value.copy(announced = true)
+        val dayGone = System.currentTimeMillis() - UserPreferences.getDistroAnnouncedAt(context, at) >= 24 * 3600 * 1000L
+        if (!holdsAnnounce || dayGone) {
+            ok = publishAnnounce(context, at, distro) && ok
+        } else if (inUse) {
+            _status.value = _status.value.copy(announced = true)
+        }
+        return ok
     }
 
     /**
@@ -133,37 +143,48 @@ object RfedDistroClient {
      * its signature over this device's public key]; the link's identity is the
      * device. The announce (§5.2) is what makes the address resolvable and
      * marks it a Distro: the node only ever learns the Distro's public key.
+     * At [node], home or the backup (§7.1); by default the node in use.
      */
-    suspend fun register(context: Context, atHello: Boolean = false): Boolean = withContext(Dispatchers.IO) {
+    suspend fun register(context: Context, atHello: Boolean = false, node: String? = null): Boolean = withContext(Dispatchers.IO) {
         val distro = DistroManager.identityHandle
         val device = StackRuntime.identityHandle
         if (distro == 0L || device == 0L) return@withContext false
-        if (registerInFlight) return@withContext registeredForHandle == distro
-        registerInFlight = true
+        val at = node?.let { RfedLink.normal(it) } ?: rfedNode(context) ?: return@withContext fail(NO_NODE)
+        val inUse = at == RfedBackup.nodeInUse(context)
+        if (!registerInFlight.add(at)) return@withContext inUse && registeredForHandle == distro
         try {
-            val node = rfedNode(context) ?: return@withContext fail(NO_NODE)
             val app = context.applicationContext as? RetichatApp ?: return@withContext fail(NO_NODE)
             val devicePublicKey = RetichatBridge.identityPublicKey(device)
                 ?: return@withContext fail("register payload: no device key")
             val payload = RfedProtocol.distroRegister(distro, devicePublicKey)
                 ?: return@withContext fail("register payload: ${RetichatBridge.lastError()}")
-            val resp = RfedLink.request(app, node, "/distro/register", payload)
+            val resp = RfedLink.request(app, at, "/distro/register", payload)
             val (ok, reason) = RfedProtocol.accepted("/distro/register", resp)
             if (!ok) {
                 // A refusal, or no answer, waits for the next hello: sending
                 // again at once would be a retry loop.
+                if (!inUse) {
+                    Log.w(TAG, "registration at ${at.take(8)}: ${reason ?: "no answer"}")
+                    return@withContext false
+                }
                 return@withContext fail("registration: ${reason ?: "no answer"}")
             }
-            registeredForHandle = distro
-            _status.value = _status.value.copy(registered = true, lastError = null)
-            Log.i(TAG, "registered device with RFed (distro=${DistroManager.deliveryHashHex})")
-            publishAnnounce(context, node, distro)
-            // Whatever waits for a Distro just adopted: the announce's answer
-            // is the readiness event (DESIGN_PRINCIPLES.md §5, §7).
-            if (!atHello) pull(context)
-            true
+            if (inUse) {
+                registeredForHandle = distro
+                _status.value = _status.value.copy(registered = true, lastError = null)
+            }
+            Log.i(TAG, "registered device with RFed at ${at.take(8)} (distro=${DistroManager.deliveryHashHex})")
+            val announced = publishAnnounce(context, at, distro)
+            if (!atHello) {
+                // Whatever waits for a Distro just adopted: the announce's answer
+                // is the readiness event (DESIGN_PRINCIPLES.md §5, §7).
+                pull(context)
+                // The backup registers it too (§7.1; plan §7, "In step").
+                (context.applicationContext as? RetichatApp)?.let { RfedBackup.registrationsChanged(it, "the Distro registered") }
+            }
+            announced
         } finally {
-            registerInFlight = false
+            registerInFlight.remove(at)
         }
     }
 
@@ -178,10 +199,13 @@ object RfedDistroClient {
         scope.launch {
             val node = rfedNode(context) ?: return@launch
             publishAnnounce(context, node, distro)
+            // Its app_data changed: the backup is handed it too (§5.2, §7.1).
+            (context.applicationContext as? RetichatApp)?.let { RfedBackup.distroAnnounceChanged(it) }
         }
     }
 
-    private suspend fun publishAnnounce(context: Context, node: String, distro: Long) {
+    /** §5.2: a new announce of the Distro Address handed to [node]. True when accepted. */
+    private suspend fun publishAnnounce(context: Context, node: String, distro: Long): Boolean {
         // §5.2: a new announce of the Distro Address, made here; its app_data
         // is today's [announce_name | nil, nil, [0xD0]]: the distro is
         // anonymous unless the user filled in the public Announce Display Name.
@@ -189,23 +213,26 @@ object RfedDistroClient {
         val appData = RfedProtocol.distroAppData(announceName)
         val payload = appData?.let { RfedProtocol.distroAnnounce(distro, it, null) } ?: run {
             Log.w(TAG, "announce payload: ${RetichatBridge.lastError()}")
-            return
+            return false
         }
-        val app = context.applicationContext as? RetichatApp ?: return
+        val app = context.applicationContext as? RetichatApp ?: return false
         val resp = RfedLink.request(app, node, "/distro/announce", payload)
         val (ok, reason) = RfedProtocol.accepted("/distro/announce", resp)
+        // The Distro's status on screen is the node in use's.
+        val inUse = RfedLink.normal(node) == RfedBackup.nodeInUse(context)
         if (ok) {
-            _status.value = _status.value.copy(announced = true)
+            if (inUse) _status.value = _status.value.copy(announced = true)
             UserPreferences.setDistroAnnouncedAt(context, RfedLink.normal(node), System.currentTimeMillis())
-            Log.i(TAG, "RFed accepted the Distro's announce")
+            Log.i(TAG, "RFed accepted the Distro's announce at ${node.take(8)}")
         } else {
             // No answer (offline, the link not up inside its 5 s) is said as no
             // answer, a refusal with what came back. Until 2026-10-10 both read
             // "RFed refused the pre-signed announce (resp=null bytes)".
-            val said = "Distro announce: ${reason ?: "no answer"}"
-            _status.value = _status.value.copy(announced = false, lastError = said)
+            val said = "Distro announce at ${node.take(8)}: ${reason ?: "no answer"}"
+            if (inUse) _status.value = _status.value.copy(announced = false, lastError = said)
             Log.w(TAG, said)
         }
+        return ok
     }
 
     /** Tell RFed this device no longer holds the distro (before forgetting it): `/distro/unregister` [Distro Address] (§5.1). */
@@ -217,14 +244,16 @@ object RfedDistroClient {
         val ok = unregisterAddress(context, address)
         registeredForHandle = 0L
         _status.value = Status()
+        // The backup removes it once the Distro is forgotten here (DistroManager.forget).
         ok
     }
 
-    private suspend fun unregisterAddress(context: Context, distroHex: String): Boolean {
-        val node = rfedNode(context) ?: return false
+    /** `/distro/unregister` [Distro Address] at [node], by default the node in use (§5.1). */
+    private suspend fun unregisterAddress(context: Context, distroHex: String, node: String? = null): Boolean {
+        val at = node ?: rfedNode(context) ?: return false
         val app = context.applicationContext as? RetichatApp ?: return false
         val payload = RfedProtocol.request(mapOf("path" to "/distro/unregister", "distro" to distroHex.lowercase())) ?: return false
-        val resp = RfedLink.request(app, node, "/distro/unregister", payload)
+        val resp = RfedLink.request(app, at, "/distro/unregister", payload)
         return RfedProtocol.accepted("/distro/unregister", resp).first
     }
 
@@ -234,9 +263,11 @@ object RfedDistroClient {
      * more pending says so as a WARNING ([DistroPullRounds]); the rest waits
      * for the next pull, which is the next event (a wake, the stream's open,
      * the app coming to the foreground), never a timer. Returns the blobs it
-     * handled; [pullOutcome] says how it ended.
+     * handled; [pullOutcome] says how it ended. At [node] (a hello's run, the
+     * backup on the way back home, a node given up, §7.3), by default the
+     * node in use.
      */
-    suspend fun pull(context: Context): Int = pullOutcome(context).blobs
+    suspend fun pull(context: Context, node: String? = null): Int = pullOutcome(context, node).blobs
 
     /**
      * How one pull ended: the blobs it handled, why it stopped short of RFed's
@@ -256,7 +287,7 @@ object RfedDistroClient {
     private val pullLock = Mutex()
 
     /** [pull], with how it ended. Never throws for a round that got no answer. */
-    suspend fun pullOutcome(context: Context): PullOutcome = withContext(Dispatchers.IO) {
+    suspend fun pullOutcome(context: Context, at: String? = null): PullOutcome = withContext(Dispatchers.IO) {
         // A Settings restart stops the stack under a round still waiting: its
         // round then gets no answer, which is that restart's doing, not a
         // failure (the truth rule; Retichat-js says the same of reconnect()).
@@ -264,7 +295,7 @@ object RfedDistroClient {
         // while it waited on pullLock is a stop under this pull too.
         val stops = StackRuntime.stops
         if (DistroManager.identityHandle == 0L) return@withContext PullOutcome(0, "no distro held")
-        val node = rfedNode(context) ?: run {
+        val node = at?.let { RfedLink.normal(it) } ?: rfedNode(context) ?: run {
             Log.w(TAG, "pull: $NO_NODE")
             return@withContext PullOutcome(0, NO_NODE)
         }
@@ -687,10 +718,9 @@ object RfedDistroClient {
         false
     }
 
-    /** The configured RFed node's identity hash, lowercased, or null when there is none. */
+    /** The node in use's identity hash (home, or the backup while it is activated, §7.3), lowercased, or null when there is none. */
     private fun rfedNode(context: Context): String? =
-        UserPreferences.getEffectiveRfedNodeIdentityHash(context).lowercase()
-            .takeIf { RfedLink.destHash(it) != null }
+        RfedBackup.nodeInUse(context).takeIf { RfedLink.destHash(it) != null }
 
     private fun fail(reason: String): Boolean {
         Log.w(TAG, "registration: $reason")

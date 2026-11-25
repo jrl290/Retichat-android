@@ -47,9 +47,10 @@ object PropagationSync {
         )
         val nodeHash = nodeManager.primaryNode
 
-        // RFed-spec/Link.md: a node of protocol version 2 takes the sync on
-        // its rfed.link, the one link this device holds to it.
-        val rfedNode = UserPreferences.getEffectiveRfedNodeIdentityHash(context)
+        // RFed-spec-next RFed.md §8: the node in use takes the sync on its
+        // rfed.link, the one link this device holds to it: home, or the
+        // backup while it is activated (§7.3).
+        val rfedNode = RfedBackup.nodeInUse(context)
         val app = context.applicationContext as? RetichatApp
         val viaRfedLink = app != null && rfedNode.length == 32 &&
             RfedPropagationCarrier.sync(app, rfedNode)?.contentEquals(nodeHash) == true
@@ -92,7 +93,7 @@ object PropagationSync {
         // route is measured only once its link is up, so RFed's, on the same
         // radio, counts too (staging, 2026-11-05: unmeasured, the sync was
         // cut at 20 s over LoRa before its link came up).
-        val rfedDest = RfedLink.destHash(UserPreferences.getEffectiveRfedNodeIdentityHash(context))
+        val rfedDest = RfedLink.destHash(RfedBackup.nodeInUse(context))
         val slow = RetichatBridge.appLinkRouteSpeed(nodeHash) == RetichatBridge.RouteSpeed.SLOW ||
             (rfedDest != null && RetichatBridge.appLinkRouteSpeed(rfedDest) == RetichatBridge.RouteSpeed.SLOW)
         val deadline = System.currentTimeMillis() + DEADLINE_MS
@@ -131,16 +132,18 @@ object PropagationSync {
     }
 
     /**
-     * The RFed node's own `lxmf.propagation`: `Destination.hash(<configured
-     * RFed identity>, "lxmf", "propagation")`, hex, or null when no RFed
-     * identity is configured. [resolvePropagationOverride]'s last branch, used
-     * when no override is set; on its own it is the distro sync proof's gate
+     * The RFed node's own `lxmf.propagation`: `Destination.hash(<the RFed
+     * node in use>, "lxmf", "propagation")`, hex, or null when no RFed
+     * identity is configured. The node in use is home, or the backup while it
+     * is activated (RFed-spec-next RFed.md §7.3: LXMF goes there too).
+     * [resolvePropagationOverride]'s last branch, used when no override is
+     * set; on its own it is the distro sync proof's gate
      * (DISTRO-SYNC-PROOF-DESIGN.md §5.4, [SyncProofGate]): an owed upload
      * carries its claim only to this node, never to an override, whose LXMF
      * would drop a three-element envelope.
      */
     fun rfedDerivedPropagationHash(context: Context): String? {
-        val rfedId = UserPreferences.getEffectiveRfedNodeIdentityHash(context)
+        val rfedId = RfedBackup.nodeInUse(context)
         if (rfedId.length != 32) return null
         return FcmTokenRegistrar.rnsDestHash(rfedId, "lxmf", listOf("propagation"))?.takeIf { it.isNotEmpty() }
     }

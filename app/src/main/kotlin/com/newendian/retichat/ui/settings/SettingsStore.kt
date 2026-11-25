@@ -3,6 +3,7 @@ package com.newendian.retichat.ui.settings
 import com.newendian.retichat.RetichatApp
 import com.newendian.retichat.service.ConnectionStateManager
 import com.newendian.retichat.service.DisplayNameSettings
+import com.newendian.retichat.service.RfedBackup
 import com.newendian.retichat.service.StackRuntime
 import com.newendian.retichat.service.UserPreferences
 import kotlinx.coroutines.flow.first
@@ -27,6 +28,9 @@ class AppSettingsStore(private val app: RetichatApp) : SettingsStore {
 
     private val dao get() = app.database.interfaceConfigDao()
 
+    /** Home and the backup as they were before [save], for [applyToStack] (RfedBackup.applied). */
+    @Volatile private var backupBefore: RfedBackup.Snapshot? = null
+
     override fun read(): SettingsValues = SettingsValues(
         announceName = DisplayNameSettings.stored(app, DisplayNameSettings.Kind.ANNOUNCE),
         messageName = DisplayNameSettings.stored(app, DisplayNameSettings.Kind.MESSAGE),
@@ -39,9 +43,13 @@ class AppSettingsStore(private val app: RetichatApp) : SettingsStore {
         localNetwork = UserPreferences.isAutoInterfaceEnabled(app),
         rtnodeBluetooth = UserPreferences.isRtnodeBluetoothEnabled(app),
         interfaces = emptyList(),
+        // RFed.md §7: the switch, and the user's backup node (empty: the automatic one).
+        backupOn = UserPreferences.isRfedBackupOn(app),
+        backupNodeHash = UserPreferences.getRfedBackupNodeIdentityHash(app),
     )
 
     override suspend fun save(draft: SettingsValues, plan: ApplyPlan): SettingsValues {
+        if (plan.rfedNode || plan.backup) backupBefore = RfedBackup.snapshot(app)
         var stored = draft.copy(rfedNodeHash = rfedNodeOrDefault(draft.rfedNodeHash))
         // Cleaned by the Rust cleaner and applied to the running router at
         // once (DisplayNameSettings): no restart.
@@ -57,6 +65,19 @@ class AppSettingsStore(private val app: RetichatApp) : SettingsStore {
                 app,
                 if (node == UserPreferences.DEFAULT_RFED_NODE_IDENTITY_HASH) "" else node,
             )
+            // The home given up is told to forget this device after the
+            // restart (RfedBackup.applied): its channels move to the new home
+            // first, so that the new stack holds no link there for them.
+            backupBefore?.let { app.rfedChannelClient.moveChannels(offOldNode = it.home, why = "on the home node given up") }
+        }
+        if (plan.backup) {
+            UserPreferences.setRfedBackupOn(app, draft.backupOn)
+            if (!draft.backupNodeHash.equals(UserPreferences.getRfedBackupNodeIdentityHash(app), ignoreCase = true)) {
+                // §7.3: the automatic choice is kept until the user changes
+                // the backup; with the field emptied again, a new one is made.
+                UserPreferences.setRfedBackupNodeIdentityHash(app, draft.backupNodeHash)
+                UserPreferences.setRfedBackupAuto(app, "")
+            }
         }
         if (plan.lxmfPropOverride) UserPreferences.setRfedLxmfPropOverride(app, draft.lxmfPropOverride)
         if (plan.defaultTcp) UserPreferences.setDefaultTcpEnabled(app, draft.defaultTcp)
@@ -80,5 +101,12 @@ class AppSettingsStore(private val app: RetichatApp) : SettingsStore {
         }
         // The card's dot follows the node now in use.
         if (plan.rfedNode) ConnectionStateManager.openRfedNodeLink()
+        // RFed.md §7.3: a home or backup given up is told to forget this
+        // device, after what waits there is pulled; the backup now chosen is
+        // brought in step. On the running stack, after its restart.
+        backupBefore?.let { before ->
+            backupBefore = null
+            if (StackRuntime.isReady) RfedBackup.applied(app, before)
+        }
     }
 }

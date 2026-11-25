@@ -102,6 +102,9 @@ object RfedProtocol {
     fun setHello(nodeLink: ByteArray, active: Boolean, since: Long?, answered: (String) -> Unit): Boolean =
         RetichatBridge.nativeRfedSetHello(nodeLink, active, since ?: -1, RfedJsonCallback { answered(it) }) == 0
 
+    /** No hello on the next link to [nodeLink]: a link that says `/forget` in its place (§3.1 rule 5, §3.6). */
+    fun clearHello(nodeLink: ByteArray): Boolean = RetichatBridge.nativeRfedClearHello(nodeLink) == 0
+
     /** The hello again on the link held to [nodeLink] (§10): true when it went. */
     fun helloAgain(nodeLink: ByteArray): Boolean = RetichatBridge.nativeRfedHelloAgain(nodeLink) == 1
 
@@ -159,4 +162,13 @@ object RfedProtocol {
     /** [heard] (node identity hex) on each `lxmf.propagation` announce heard with LXMF's terms (§8). One for the process. */
     fun onPropagationHeard(heard: (String) -> Unit): Boolean =
         RetichatBridge.nativeRfedOnPropagationHeard(RfedJsonCallback { heard(it) }) == 0
+
+    /**
+     * [heard] on each node's `rfed.link` announce heard, a path response
+     * included (§2): `{"node", "link", "name", "version", "backup", "usable",
+     * "hops"}`, hops null when no path is held. The automatic choice of the
+     * backup node is made from these (§7.3). One for the process.
+     */
+    fun onNodeHeard(heard: (String) -> Unit): Boolean =
+        RetichatBridge.nativeRfedOnNodeHeard(RfedJsonCallback { heard(it) }) == 0
 }

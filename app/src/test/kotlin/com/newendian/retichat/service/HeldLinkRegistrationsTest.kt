@@ -44,14 +44,21 @@ class HeldLinkRegistrationsTest {
         // registers each it has that is not listed, and removes each listed that
         // it no longer has. One not answered [true] goes again at the next hello:
         // each new link brings one, and no timer sends it.
+        // Home and the backup hold the same relays (RFed-spec-next RFed.md
+        // §6.2, §7.1): the lists of both are this device's own (RfedBackup.ownLists).
         val hello = src("RfedHello.kt")
-        assertTrue(hello.contains(".put(\"relays\", if (home) RfedNotifyRegistrar.relays(app) else JSONArray())"))
+        assertTrue(hello.contains("val own = if (role.holdsLists) {\n            RfedBackup.ownLists(app)"))
+        assertTrue(src("RfedBackup.kt").contains(".put(\"relays\", RfedNotifyRegistrar.relays(app))"))
         assertTrue(hello.contains("RfedNotifyRegistrar.atHello(app, node, first.registerRelays, first.unregisterRelays)"))
         val registrar = src("RfedNotifyRegistrar.kt")
         val register = between(registrar, "private suspend fun registerRelay(", "private suspend fun send(")
         assertTrue(
             "once a run, and owed again when not answered true",
-            ordered(register, "if (alias == 0L || !relaysSent.add(key)) return", "send(app, node, \"/notify/register\", data)", "if (!ok) relaysSent.remove(key)"),
+            ordered(register, "if (!relaysSent.add(key)) return true", "send(app, node, \"/notify/register\", data)", "if (!ok) relaysSent.remove(key)"),
+        )
+        assertTrue(
+            "a node that forgot this device is owed its relays again",
+            between(registrar, "fun forgotten(node: String) {", "\n    }").contains("relaysSent.removeAll {"),
         )
         assertTrue("a run's sends are forgotten when its stack stops", between(registrar, "fun onStackStopped() {", "\n    }").contains("relaysSent.clear()"))
         assertTrue("the answer is app-links' reading (§3.3)", between(registrar, "private suspend fun send(", "    /**").contains("RfedProtocol.accepted(path, answer)"))

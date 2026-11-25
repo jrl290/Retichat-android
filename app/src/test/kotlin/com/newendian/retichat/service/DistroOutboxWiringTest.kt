@@ -250,7 +250,8 @@ class DistroOutboxWiringTest {
         // The derived hash is the branch of resolvePropagationOverride used when no override is set, and nothing more.
         val sync = read("service/PropagationSync.kt")
         val derived = body(sync, "fun rfedDerivedPropagationHash(context: Context): String? {", "\n    }")
-        assertTrue(derived.contains("UserPreferences.getEffectiveRfedNodeIdentityHash(context)"))
+        // The RFed node in use: home, or the backup while it is activated (RFed-spec-next RFed.md §7.3).
+        assertTrue(derived.contains("RfedBackup.nodeInUse(context)"))
         assertTrue(derived.contains("FcmTokenRegistrar.rnsDestHash(rfedId, \"lxmf\", listOf(\"propagation\"))"))
         for (override in listOf("getRfedLxmfPropOverride", "getLxmfPropagationHash")) assertFalse(override, derived.contains(override))
         val resolve = body(sync, "fun resolvePropagationOverride(context: Context): String? {", "fun rfedDerivedPropagationHash(")

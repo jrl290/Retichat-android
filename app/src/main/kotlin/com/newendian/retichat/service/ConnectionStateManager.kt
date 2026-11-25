@@ -93,6 +93,12 @@ object ConnectionStateManager {
     /** Times each node's link went down, counted as the event arrives (not under stateMutex). */
     private val appLinkDowns = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
+    /** Times each node's link ended, down (DISCONNECTED) or closed (NONE), counted as the event arrives. */
+    private val appLinkEnds = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    /** How many times [destHash]'s link has ended so far ([appLinkEnds]): an end told after a reading is one more. */
+    fun appLinkEndCount(destHash: ByteArray): Long = appLinkEnds[destHash.toHex()] ?: 0L
+
     /** Each node's slow-route requests holding or waiting for its turn ([slowRouteIdle]). */
     private val slowRouteWaiting = java.util.concurrent.ConcurrentHashMap<String, Int>()
 
@@ -153,6 +159,11 @@ object ConnectionStateManager {
                         // request waiting its turn sees the link went down.
                         if (status == RetichatBridge.AppLinkStatus.DISCONNECTED) {
                             appLinkDowns.merge(key, 1L, Long::plus)
+                        }
+                        // And every end, a close of ours too, so a hello
+                        // waited on decides by the ends after it (RfedLink).
+                        if (status == RetichatBridge.AppLinkStatus.DISCONNECTED || status == RetichatBridge.AppLinkStatus.NONE) {
+                            appLinkEnds.merge(key, 1L, Long::plus)
                         }
                         // Hop onto our own scope so handlers don't run
                         // on the link-actor thread.

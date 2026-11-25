@@ -13,8 +13,9 @@ import java.io.File
 
 /**
  * This device's wakes (RFed-spec-next `RFed.md` §6): the alias, its wake
- * address, and the relays registered with the home node. The iOS app has the
- * same (RfedNotifyRegistrar.swift).
+ * address, and the relays registered with the home node, and the same with
+ * the backup node (§6.2, §7.1; RfedBackup). The iOS app has the same
+ * (RfedNotifyRegistrar.swift).
  *
  * The alias is an identity of its own, made once and kept in the app's private
  * files: the node and a push bridge know the device only by it, never by its
@@ -131,29 +132,36 @@ object RfedNotifyRegistrar {
     }
 
     /**
-     * What the home node's hello says of the relays, brought in step: each row
+     * What the hello of a node says of the relays, brought in step: each row
      * it has lost registered (`/notify/register` [alias key, bridge]), each it
      * holds that this device no longer has removed (`/notify/unregister`
-     * [wake address, bridge]).
+     * [wake address, bridge]). Home and the backup hold the same relays
+     * (RFed.md §6.2, §7.1). True when every request was accepted.
      */
-    suspend fun atHello(app: RetichatApp, node: String, register: List<Pair<String, String?>>, unregister: List<Pair<String, String?>>) {
+    suspend fun atHello(app: RetichatApp, node: String, register: List<Pair<String, String?>>, unregister: List<Pair<String, String?>>): Boolean {
+        var all = true
         for ((wake, bridge) in unregister) {
             val data = RfedProtocol.request(mapOf("path" to "/notify/unregister", "wake_address" to wake, "bridge" to bridge))
             val ok = send(app, node, "/notify/unregister", data)
-            Log.i(TAG, "relay ${wake.take(8)} via ${bridge?.take(8) ?: "none"}: ${if (ok) "removed" else "not removed"}")
+            all = ok && all
+            Log.i(TAG, "relay ${wake.take(8)} via ${bridge?.take(8) ?: "none"} at ${node.take(8)}: ${if (ok) "removed" else "not removed"}")
         }
-        for ((_, bridge) in register) registerRelay(app, node, bridge?.let { RfedProtocol.bytes(it) })
+        for ((_, bridge) in register) all = registerRelay(app, node, bridge?.let { RfedProtocol.bytes(it) }) && all
+        return all
     }
 
-    private suspend fun registerRelay(app: RetichatApp, node: String, bridge: ByteArray?) {
+    /** `/notify/register` at [node], once a run; true when it is registered or on its way there. */
+    private suspend fun registerRelay(app: RetichatApp, node: String, bridge: ByteArray?): Boolean {
         val key = "$node/${bridge?.toHex() ?: "-"}"
         val alias = aliasHandle
-        if (alias == 0L || !relaysSent.add(key)) return
-        val aliasKey = RetichatBridge.identityPublicKey(alias) ?: run { relaysSent.remove(key); return }
+        if (alias == 0L) return false
+        if (!relaysSent.add(key)) return true
+        val aliasKey = RetichatBridge.identityPublicKey(alias) ?: run { relaysSent.remove(key); return false }
         val data = RfedProtocol.request(mapOf("path" to "/notify/register", "alias_key" to aliasKey.toHex(), "bridge" to bridge?.toHex()))
         val ok = send(app, node, "/notify/register", data)
         if (!ok) relaysSent.remove(key)
-        Log.i(TAG, "relay via ${bridge?.toHex()?.take(8) ?: "none"}: ${if (ok) "registered" else "not registered"}")
+        Log.i(TAG, "relay via ${bridge?.toHex()?.take(8) ?: "none"} at ${node.take(8)}: ${if (ok) "registered" else "not registered"}")
+        return ok
     }
 
     private suspend fun send(app: RetichatApp, node: String, path: String, data: ByteArray?): Boolean {
@@ -166,16 +174,23 @@ object RfedNotifyRegistrar {
 
     /**
      * The bridge holds the token in the new form now ([FcmTokenRegistrar]):
-     * the relay through it goes to the home node at once when its last hello
-     * did not list it; otherwise the next hello brings it in step.
+     * the relay through it goes to the node in use (home, or the backup while
+     * it is activated) at once when its last hello did not list it; otherwise
+     * the next hello brings it in step. The backup follows in step (§7.1).
      */
     fun tokenRegistered(context: Context, bridge: ByteArray) {
         val app = context.applicationContext as? RetichatApp ?: return
-        val node = RfedLink.normal(UserPreferences.getEffectiveRfedNodeIdentityHash(context))
+        RfedBackup.registrationsChanged(app, "a relay through the bridge")
+        val node = RfedBackup.nodeInUse(context)
         val hello = RfedLink.hello(node) ?: return
         val wake = wakeAddress()?.toHex() ?: return
         if (listed(hello, wake, bridge.toHex())) return
         scope.launch { registerRelay(app, node, bridge) }
+    }
+
+    /** [node] forgot this device (`/forget`, §3.6): its relays there are gone, and go again if it is asked to hold them. */
+    fun forgotten(node: String) {
+        relaysSent.removeAll { it.startsWith("${RfedLink.normal(node)}/") }
     }
 
     private fun listed(hello: org.json.JSONObject, wake: String, bridge: String?): Boolean {
@@ -192,13 +207,15 @@ object RfedNotifyRegistrar {
      * Host the wake address with a mesh radio set up: proving every packet
      * that reaches it, each wake opened with the alias and handed to [onWake].
      * Announced through the radios when it has not been in the last day. Its
-     * relay with no bridge then goes to the node by the hello's differences,
-     * or at once when the hello is in.
+     * relay with no bridge then goes to the node in use by the hello's
+     * differences, or at once when the hello is in; the backup follows in
+     * step (§7.1). A wake from home or the backup is acted on (§7.3; the
+     * stack names the node, RfedBackup.nodeNamed).
      */
     fun hostWake(app: RetichatApp, onWake: (String) -> Unit) {
         val alias = aliasHandle
         if (hostedWake != null || alias == 0L) return
-        val home = listOfNotNull(RfedLink.destHash(UserPreferences.getEffectiveRfedNodeIdentityHash(app)))
+        val home = RfedBackup.wakeNodes(app)
         if (!RfedProtocol.hostWake(alias, home, onWake)) {
             Log.w(MeshWake.TAG, "the wake address was not hosted: ${RetichatBridge.lastError()}")
             return
@@ -210,7 +227,8 @@ object RfedNotifyRegistrar {
             Log.i(MeshWake.TAG, "wake address announced on $went interface(s)")
         }
         Log.i(MeshWake.TAG, "wake address ${hostedWake?.toHex()?.take(8) ?: "?"} hosted")
-        val node = RfedLink.normal(UserPreferences.getEffectiveRfedNodeIdentityHash(app))
+        RfedBackup.registrationsChanged(app, "a relay with no bridge")
+        val node = RfedBackup.nodeInUse(app)
         val hello = RfedLink.hello(node) ?: return
         val wake = hostedWake?.toHex() ?: return
         if (!listed(hello, wake, null)) scope.launch { registerRelay(app, node, null) }
@@ -255,20 +273,9 @@ object RfedNotifyRegistrar {
         return byteArrayOf(0x93.toByte()) + bin(value) + bin(pubkey) + bin(sig)
     }
 
-    /**
-     * The user chose another node in Settings: the one given up is told to
-     * forget this device (`/forget`, §3.6). The next start registers at the
-     * new one by its hello.
-     */
-    fun deregisterFrom(context: Context, oldNodeHex: String) {
-        val app = context.applicationContext as? RetichatApp ?: return
-        val node = RfedLink.normal(oldNodeHex)
-        val data = RfedProtocol.request(mapOf("path" to "/forget")) ?: return
-        scope.launch {
-            val ok = send(app, node, "/forget", data)
-            Log.i(TAG, "/forget at the node given up ${node.take(8)}: ${if (ok) "forgotten" else "not answered true"}")
-        }
-    }
+    // A node given up, another home chosen in Settings among them, is told to
+    // forget this device after what waits there is pulled: RfedBackup.giveUp
+    // (§3.6, §7.3).
 
     private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it) }
 }

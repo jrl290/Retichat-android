@@ -31,16 +31,17 @@ object RfedPropagationCarrier {
     /**
      * Set the router's carrier to [nodeHex]'s rfed.link at the cost LXMF's
      * announce there asks, or take it away from a node of an old version; only
-     * for the node this device propagates through (Settings, else the
-     * default). Returns the `lxmf.propagation` hash the carrier reaches: the
-     * router uses it while that is its propagation node.
+     * for the node this device propagates through, the node in use: home
+     * (Settings, else the default), or the backup while it is activated
+     * (RFed-spec-next RFed.md §7.3). Returns the `lxmf.propagation` hash the
+     * carrier reaches: the router uses it while that is its propagation node.
      */
     fun sync(app: RetichatApp, nodeHex: String): ByteArray? {
         listen(app)
         val node = RfedLink.normal(nodeHex)
         // Only the node this device propagates through decides: it also links
-        // to the nodes its channels live on.
-        if (node != RfedLink.normal(UserPreferences.getEffectiveRfedNodeIdentityHash(app))) return null
+        // to the nodes its channels live on, and to its backup in step.
+        if (node != RfedBackup.nodeInUse(app)) return null
         val router = StackRuntime.routerHandle
         val identity = RfedProtocol.bytes(node)?.takeIf { it.size == 16 }
         if (router == 0L || identity == null) return null

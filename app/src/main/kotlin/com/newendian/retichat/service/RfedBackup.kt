@@ -1,0 +1,857 @@
+package com.newendian.retichat.service
+
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import android.widget.Toast
+import com.newendian.retichat.RetichatApp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Backup (RFed-spec-next `RFed.md` §7): besides its home node the device
+ * registers with a second node, its backup node, and it is the app that turns
+ * to the backup when it finds home down. No node watches another. The design
+ * is the plan's §7, "How each client does it" (app-links
+ * APPS-NEW-PROTOCOL-PLAN.md): each step follows an event, none a timer, and a
+ * step that fails waits for the next event (DESIGN_PRINCIPLES §1, §3).
+ *
+ * - The backup node: the user's choice in Settings, else the automatic one;
+ *   never home; none while backup is off ([BackupRules.backupOf]). The
+ *   automatic choice is made when a backup is first wanted, among the
+ *   version-3 nodes heard in this run whose announce says backup, other than
+ *   home: the fewest hops, then the first heard ([BackupChoice]). With none
+ *   heard yet, the first such announce makes it. It is kept until the user
+ *   changes it or the node answers `no_backup`.
+ * - In step ([inStep]): after the run that follows a hello at home, and after
+ *   any change to the device's own registrations, when the lists differ from
+ *   what was last brought to the backup or that hello is a day old: a silent
+ *   hello at the backup, the same differences as after a home hello, nothing
+ *   pulled, and the link closed. One run at a time.
+ * - Over ([over]): at a start or a wake the app links home, as before. When
+ *   that link cannot be made (it never comes up, or closes before the hello
+ *   is answered) and a backup is known, the backup is linked with an active
+ *   hello and `since`, the seconds since the device last heard from home, and
+ *   recorded as activated. A refused hello at home is an answer, not a home
+ *   that is down.
+ * - While activated the backup is the node in use ([nodeInUse]): posts,
+ *   Distro Sync, registrations, LXMF and wakes naming it go there. Home is
+ *   linked again at each start, each wake and each announce of it.
+ * - Back ([back]): at the first hello home answers while the backup is
+ *   activated, a silent hello at the backup, what it lists as waiting pulled,
+ *   the link closed, and the backup recorded as silent.
+ * - Giving up a node ([giveUp]): another home or backup chosen, backup
+ *   switched off, or `no_backup`: a hello there as it was, what waits pulled,
+ *   then `/forget` (§3.6), also when the hello was refused.
+ *
+ * What a run does at each node is [RfedHello]'s, by the node's role here
+ * ([roleAt]); the hello each link says is [RfedLink]'s, by [helloAt]. The
+ * iOS app and the web have the same.
+ */
+object RfedBackup {
+
+    private const val TAG = "RfedBackup"
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + logEscapedExceptions(TAG))
+
+    /**
+     * What Settings shows (plan §7, "Settings"): the backup node while it is
+     * the node in use, and the automatic choice, once made.
+     */
+    data class State(val inUse: String? = null, val automatic: String? = null)
+
+    private val _state = MutableStateFlow(State())
+    val state: StateFlow<State> = _state.asStateFlow()
+
+    private val choice = BackupChoice()
+
+    /** A backup is wanted and none is known: the first announce of a node that may be one makes the choice. */
+    @Volatile private var waitingForAnnounce = false
+    @Volatile private var listening = false
+
+    /** Home answered a hello while the backup is activated: home is the node in use again, and [back] is under way or due. */
+    @Volatile private var homeBack = false
+
+    /** The switch over under way: the backup it activates, and that hello's `since`. */
+    private class Over(val node: String, val since: Long?)
+
+    @Volatile private var over: Over? = null
+    private val overLock = Any()
+
+    /** A wake named the backup: its hello there is active (plan §7, "Wakes"). */
+    @Volatile private var wokenBy: String? = null
+
+    /** The nodes being given up, each with the hello it is said there. */
+    private val givingUp = ConcurrentHashMap<String, BackupRules.Hello>()
+
+    /** One in-step run at a time; a change during one asks for one more after it. */
+    private val inStepTurns = RfedCollect.Turns()
+    private val overRunning = AtomicBoolean(false)
+    private val backRunning = AtomicBoolean(false)
+
+    /** When home was last written down as heard from, ms: written at most once a second. */
+    @Volatile private var homeHeardWritten = 0L
+
+    // ── Which node ──
+
+    /** The home node: the one chosen in Settings, else the default. */
+    fun home(context: Context): String = RfedLink.normal(UserPreferences.getEffectiveRfedNodeIdentityHash(context))
+
+    /** The backup node, or null: none known yet, or backup off. */
+    fun backup(context: Context): String? = UserPreferences.getRfedBackupNode(context)
+
+    private fun activated(context: Context): Boolean = UserPreferences.isRfedBackupActivated(context)
+
+    /** The node in use (plan §7): the backup while it is activated, else home. */
+    fun nodeInUse(context: Context): String =
+        BackupRules.inUseOf(home(context), backup(context), activated(context), homeBack)
+
+    /** The node that serves what this device keeps at [nodeHex]: a channel joined at home is served by the node in use. */
+    fun serving(context: Context, nodeHex: String): String {
+        val node = RfedLink.normal(nodeHex)
+        return if (node == home(context)) nodeInUse(context) else node
+    }
+
+    /** Whether [nodeHex] holds this device's lists, its Distro and its relays among them: home and the backup (§7.1). */
+    fun holdsLists(context: Context, nodeHex: String): Boolean {
+        val node = RfedLink.normal(nodeHex)
+        return node == home(context) || node == backup(context)
+    }
+
+    /** The link addresses of home and the backup: the nodes whose wakes this device acts on (§6.3; plan §7, "Wakes"). */
+    fun wakeNodes(context: Context): List<ByteArray> =
+        listOfNotNull(home(context), backup(context)).mapNotNull { RfedLink.destHash(it) }
+
+    /** The node a wake names by its link address [link] (§6.3): home or the backup, else null, and the wake is not acted on. */
+    fun nodeNamed(context: Context, link: ByteArray): String? =
+        listOfNotNull(home(context), backup(context)).firstOrNull { RfedLink.destHash(it)?.contentEquals(link) == true }
+
+    /** What a hello at [nodeHex] starts (RfedHello's run). */
+    internal fun roleAt(context: Context, nodeHex: String): BackupRules.Role {
+        val node = RfedLink.normal(nodeHex)
+        return BackupRules.roleOf(node, home(context), backup(context), activated(context), homeBack, givingUp.containsKey(node))
+    }
+
+    /** The hello the next link to [nodeHex] says (RfedLink.ensure), or says again. */
+    internal fun helloAt(context: Context, nodeHex: String): BackupRules.Hello {
+        val node = RfedLink.normal(nodeHex)
+        val switching = over?.takeIf { it.node == node }
+        return BackupRules.helloOf(
+            node = node,
+            backup = backup(context),
+            activated = activated(context),
+            homeBack = homeBack,
+            givingUp = givingUp[node],
+            over = switching != null,
+            overSince = switching?.since,
+            woken = wokenBy == node,
+        )
+    }
+
+    // ── The lists ──
+
+    /** This device's lists as home holds them (§3.2, lists 1 to 3), the same at the backup (plan §7: "Home and backup hold the same relays"). */
+    suspend fun ownLists(app: RetichatApp): JSONObject = JSONObject()
+        .put("channels", app.rfedChannelClient.registrations(home(app)))
+        .put("distros", JSONArray().apply { DistroManager.deliveryHashHex?.let { put(it.lowercase()) } })
+        .put("relays", RfedNotifyRegistrar.relays(app))
+
+    /** What this device may still want from a node it leaves: every channel it has, and its Distro (plan §7, "Back", "Giving up a node"). */
+    suspend fun everything(app: RetichatApp): JSONObject = JSONObject()
+        .put("channels", app.rfedChannelClient.allRegistrations())
+        .put("distros", JSONArray().apply { DistroManager.deliveryHashHex?.let { put(it.lowercase()) } })
+        .put("relays", JSONArray())
+
+    /** [lists], as [ownLists] gives them, in [BackupRules.lists]' one form. */
+    fun listsOf(lists: JSONObject): String {
+        fun rows(key: String) = lists.optJSONArray(key) ?: JSONArray()
+        val channels = rows("channels").let { a ->
+            (0 until a.length()).mapNotNull { i -> a.optJSONArray(i)?.let { it.optString(0) to it.optBoolean(1) } }
+        }
+        val distros = rows("distros").let { a -> (0 until a.length()).map { a.optString(it) } }
+        val relays = rows("relays").let { a ->
+            (0 until a.length()).mapNotNull { i -> a.optJSONArray(i)?.let { it.optString(0) to (if (it.isNull(1)) null else it.optString(1)) } }
+        }
+        return BackupRules.lists(channels, distros, relays)
+    }
+
+    // ── A start, a wake (plan §7, "Over") ──
+
+    /**
+     * The start (StackRuntime's bootstrap): home is linked, as before, and
+     * when that link cannot be made the backup takes over ([over]). Over a
+     * slow route home is not linked just to be pushed to
+     * (RfedLink.holdsNoLink): the next wake links. Listens, once a process,
+     * for the nodes heard, for the automatic choice.
+     */
+    fun atStart(app: RetichatApp) {
+        listen(app)
+        publishState(app)
+        if (RfedLink.holdsNoLink(home(app))) return
+        val stops = StackRuntime.stops
+        scope.launch { linkHome(app, "at this start", stops) }
+    }
+
+    /**
+     * A wake, or a collection (RfedCollect, WakeWorker): the node the wake
+     * names, home or the backup ([nodeNamed]; null when it names none or did
+     * not open). One naming the backup links there with an active hello, then
+     * home again, as at each wake: home's answer brings the device back. Any
+     * other links home, and the backup when home cannot be linked. Returns
+     * once the runs their hellos started have ended.
+     */
+    suspend fun collect(app: RetichatApp, named: String?, why: String) {
+        val backup = backup(app)
+        if (named != null && named == backup) {
+            Log.i(TAG, "$why names the backup ${backup.take(8)}: an active hello there, then home")
+            if (!activated(app)) synchronized(overLock) { wokenBy = backup }
+            try {
+                RfedHello.say(app, backup)
+            } finally {
+                wokenBy = null
+            }
+            RfedHello.say(app, home(app))
+            return
+        }
+        linkHome(app, why, StackRuntime.stops)
+    }
+
+    /** Home's hello; when its link cannot be made, the backup: the node in use while activated, else the switch over. */
+    private suspend fun linkHome(app: RetichatApp, why: String, stops: Long) {
+        val home = home(app)
+        val outcome = when (RfedHello.say(app, home)) {
+            RfedHello.Said.Ran -> BackupRules.Outcome.ACCEPTED
+            is RfedHello.Said.Refused -> BackupRules.Outcome.REFUSED
+            RfedHello.Said.NotMade -> BackupRules.Outcome.NOT_MADE
+            // Not tried (an old version, no identity): nothing to judge.
+            RfedHello.Said.Unusable -> return
+        }
+        // A stop under it (Settings' restart) decides nothing for the next stack.
+        if (StackRuntime.stops != stops) return
+        // A refused hello is an answer, not a home that is down.
+        val backup = backup(app)
+        when (BackupRules.afterHome(outcome, activated(app), backup != null)) {
+            BackupRules.AfterHome.NOTHING -> Unit
+            BackupRules.AfterHome.BACKUP_IN_USE -> {
+                Log.i(TAG, "home ${home.take(8)} cannot be linked ($why): the backup ${backup?.take(8)} is the node in use")
+                backup?.let { RfedHello.say(app, it) }
+            }
+            BackupRules.AfterHome.OVER -> over(app, why)
+        }
+    }
+
+    /**
+     * Home is down as the app sees it: the backup is linked with an active
+     * hello and `since`, the seconds since the device last heard from home
+     * (§7.2: the node queues what arrived for the device in that time), and
+     * the whole run follows its hello there. Recorded as activated once that
+     * hello is accepted ([onHello]). One at a time.
+     */
+    private suspend fun over(app: RetichatApp, why: String) {
+        if (!UserPreferences.isRfedBackupOn(app) || activated(app)) return
+        val backup = wantBackup(app) ?: run {
+            Log.i(TAG, "home ${home(app).take(8)} cannot be linked ($why), and no backup node is known")
+            return
+        }
+        if (!overRunning.compareAndSet(false, true)) return
+        try {
+            val since = BackupRules.since(System.currentTimeMillis(), UserPreferences.getRfedHomeHeardAt(app))
+            Log.i(TAG, "home ${home(app).take(8)} cannot be linked ($why): the backup ${backup.take(8)} " +
+                "is activated, since ${since ?: "nil"} s")
+            synchronized(overLock) { over = Over(backup, since) }
+            when (val said = RfedHello.say(app, backup)) {
+                RfedHello.Said.Ran -> Log.i(TAG, "the backup ${backup.take(8)} is the node in use")
+                is RfedHello.Said.Refused -> Log.w(TAG, "the backup ${backup.take(8)} refused the hello: ${said.reason}")
+                else -> Log.w(TAG, "the backup ${backup.take(8)} cannot be linked either: the next start or wake links home again")
+            }
+            // Not activated: nothing re-opens the backup's link with a silent
+            // hello meanwhile; the next start or wake decides again.
+            if (!activated(app)) RfedLink.close(backup)
+        } finally {
+            over = null
+            overRunning.set(false)
+        }
+    }
+
+    // ── What the hellos say ──
+
+    /**
+     * Each answer to a hello, on a thread of the stack's, before anything
+     * waits on it or runs (RfedLink): home answering is hearing from home, and
+     * brings the device back while the backup is activated; the backup's
+     * acceptance of the hello that activates it is recorded. A `no_backup` is
+     * acted on by whoever said that hello, once its link has closed
+     * ([refusedBackup]).
+     */
+    fun onHello(app: RetichatApp, nodeHex: String, answer: JSONObject) {
+        val node = RfedLink.normal(nodeHex)
+        val ok = answer.optBoolean("ok")
+        val reason = if (ok) null else answer.optString("reason", "unreadable")
+        if (node == home(app)) {
+            // A refused hello is an answer too: home is up (plan §7, "Over").
+            if (reason != "no answer") heard(app, node)
+            if (ok && activated(app)) {
+                wokenBy = null
+                if (!homeBack) {
+                    homeBack = true
+                    Log.i(TAG, "home ${node.take(8)} answered its hello while the backup was activated: back home")
+                    publishState(app)
+                }
+                scope.launch { back(app) }
+            }
+            return
+        }
+        if (node != backup(app)) return
+        if (ok && !activated(app) && (over?.node == node || wokenBy == node)) {
+            UserPreferences.setRfedBackupActivated(app, true)
+            // `since` goes with the hello that activates it, and with no other.
+            over = null
+            wokenBy = null
+            homeBack = false
+            Log.i(TAG, "the backup ${node.take(8)} is activated: it is the node in use")
+            publishState(app)
+        }
+    }
+
+    /** An answer or a push on [nodeHex]'s link: for home, when the device last heard from it (the `since` of §7.3). */
+    fun heard(context: Context, nodeHex: String) {
+        if (RfedLink.normal(nodeHex) != home(context)) return
+        val now = System.currentTimeMillis()
+        if (now - homeHeardWritten < 1000L) return
+        homeHeardWritten = now
+        UserPreferences.setRfedHomeHeardAt(context, now)
+    }
+
+    /**
+     * Back home (plan §7, "Back"): a silent hello at the backup, what that
+     * answer lists as waiting pulled, the link closed, and the backup recorded
+     * as silent (RfedHello, [BackupRules.Role.BACK], then [wentBack]). Saying
+     * the silent hello first leaves nothing queued at the backup. A backup
+     * that cannot be linked stays activated there until home's next hello.
+     */
+    private suspend fun back(app: RetichatApp) {
+        if (!backRunning.compareAndSet(false, true)) return
+        try {
+            val backup = backup(app)
+            if (backup == null) {
+                UserPreferences.setRfedBackupActivated(app, false)
+                homeBack = false
+                publishState(app)
+                return
+            }
+            Log.i(TAG, "back home: a silent hello at the backup ${backup.take(8)}, then what waits there")
+            when (val said = RfedHello.say(app, backup)) {
+                RfedHello.Said.Ran -> Unit
+                is RfedHello.Said.Refused -> {
+                    Log.w(TAG, "back home: the backup ${backup.take(8)} refused the silent hello: ${said.reason}")
+                    if (said.reason == "no_backup") refusedBackup(app, backup)
+                }
+                else -> Log.w(TAG, "back home: the backup ${backup.take(8)} cannot be linked; it stays activated there until home's next hello")
+            }
+        } finally {
+            backRunning.set(false)
+        }
+    }
+
+    /**
+     * The end of the run at the backup on the way back (RfedHello,
+     * [BackupRules.Role.BACK]), whichever hello started it: what waited there
+     * is pulled, so its link is closed and the backup recorded as silent.
+     */
+    fun wentBack(app: RetichatApp, nodeHex: String) {
+        val node = RfedLink.normal(nodeHex)
+        RfedLink.close(node)
+        UserPreferences.setRfedBackupActivated(app, false)
+        homeBack = false
+        Log.i(TAG, "back home: the backup ${node.take(8)} is silent again")
+        publishState(app)
+    }
+
+    /**
+     * The backup answered `no_backup` to a silent hello (§7.1): it takes no
+     * backup registrations. It is not kept as the backup (§7.3: "kept until
+     * the user changes it, or it answers no_backup"), not chosen again in this
+     * run, and given up: a refused hello changes nothing there, so a
+     * registration that was active stays active and is pulled before
+     * `/forget`; one that was silent has `/forget` said in place of a hello.
+     * Another backup is chosen when one is next wanted. Called once the
+     * refused hello's link has closed (RfedHello.say).
+     */
+    private suspend fun refusedBackup(app: RetichatApp, node: String) {
+        choice.refused(node)
+        val wasActive = activated(app)
+        Log.i(TAG, "the backup ${node.take(8)} answered no_backup: it is given up")
+        if (UserPreferences.getRfedBackupNodeIdentityHash(app) == node) {
+            UserPreferences.setRfedBackupNodeIdentityHash(app, "")
+            Handler(Looper.getMainLooper()).post {
+                Toast.makeText(app, "Your backup RFed node takes no backups, so Retichat now chooses one", Toast.LENGTH_LONG).show()
+            }
+        }
+        if (UserPreferences.getRfedBackupAuto(app) == node) UserPreferences.setRfedBackupAuto(app, "")
+        if (wasActive) {
+            UserPreferences.setRfedBackupActivated(app, false)
+            homeBack = false
+        }
+        publishState(app)
+        giveUp(app, node, BackupRules.Hello(active = wasActive), refused = !wasActive, why = "no_backup")
+        inStep(app, "the backup node was given up")
+    }
+
+    // ── In step (plan §7, "In step") ──
+
+    /** A change to this device's own registrations: a channel joined or left, a wake flag, the Distro, a relay. */
+    fun registrationsChanged(app: RetichatApp, why: String) {
+        if (StackRuntime.isReady) inStep(app, why)
+    }
+
+    /**
+     * The Distro's announce changed (its app_data, §5.2): the backup is handed
+     * the new one at its next in-step run, which is due now (what was brought
+     * there, and when it was last handed the announce, are forgotten).
+     */
+    fun distroAnnounceChanged(app: RetichatApp) {
+        val backup = backup(app) ?: return
+        if (activated(app)) return
+        UserPreferences.setDistroAnnouncedAt(app, backup, 0L)
+        UserPreferences.setRfedBackupBrought(app, null)
+        registrationsChanged(app, "the Distro's announce changed")
+    }
+
+    /** Bring the backup in step when it is due; one run at a time, and a change during one asks for one more. */
+    fun inStep(app: RetichatApp, why: String) {
+        if (!inStepTurns.ask(linkOpened = false)) return
+        scope.launch {
+            try {
+                do {
+                    try {
+                        inStepOnce(app, why)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w(TAG, "in step ($why) ended on an error: $e", e)
+                    }
+                } while (inStepTurns.next())
+            } catch (e: CancellationException) {
+                inStepTurns.stopped()
+                throw e
+            }
+        }
+    }
+
+    /**
+     * Link to the backup with a silent hello, send the same differences as
+     * after a hello at home, pull nothing, close the link (RfedHello,
+     * [BackupRules.Role.IN_STEP], then [inStepRan]). While the backup is
+     * activated it is the node in use: every change goes to it, and its own
+     * hellos bring it in step.
+     */
+    private suspend fun inStepOnce(app: RetichatApp, why: String) {
+        if (!StackRuntime.isReady || !UserPreferences.isRfedBackupOn(app) || activated(app)) return
+        val backup = wantBackup(app) ?: return
+        val lists = listsOf(ownLists(app))
+        if (!BackupRules.inStepDue(backup, lists, UserPreferences.getRfedBackupBrought(app), System.currentTimeMillis())) return
+        Log.i(TAG, "in step ($why): a silent hello at the backup ${backup.take(8)}, then the differences")
+        when (val said = RfedHello.say(app, backup)) {
+            RfedHello.Said.Ran -> Unit
+            is RfedHello.Said.Refused -> {
+                Log.w(TAG, "in step: the backup ${backup.take(8)} refused the silent hello: ${said.reason}")
+                if (said.reason == "no_backup") refusedBackup(app, backup)
+            }
+            else -> {
+                Log.w(TAG, "in step: the backup ${backup.take(8)} cannot be linked; the next change or hello at home brings it in step")
+                // Nothing re-opens it meanwhile: the next event does.
+                if (!activated(app) && over == null) RfedLink.close(backup)
+            }
+        }
+    }
+
+    /**
+     * The end of the run at the backup kept in step, whichever hello started
+     * it: what it holds written down ([brought]), and its link closed (plan
+     * §7, "In step"), unless the backup is being activated meanwhile.
+     */
+    fun inStepRan(app: RetichatApp, nodeHex: String, lists: String, ok: Boolean) {
+        val node = RfedLink.normal(nodeHex)
+        brought(app, node, lists, ok)
+        // Under the lock the switch over is begun under: a link it is about to say its hello on is not closed.
+        synchronized(overLock) {
+            if (!activated(app) && over?.node != node && wokenBy != node && !givingUp.containsKey(node)) RfedLink.close(node)
+        }
+    }
+
+    /**
+     * The end of the run at the backup, in step or in use: what it holds now
+     * ([lists], that hello's time), written down when every difference was
+     * accepted. Otherwise the next change or hello at home tries again.
+     */
+    fun brought(context: Context, nodeHex: String, lists: String, ok: Boolean) {
+        val node = RfedLink.normal(nodeHex)
+        if (!ok) {
+            Log.i(TAG, "${node.take(8)}: not every difference was accepted; the backup is brought in step at the next change or hello at home")
+            return
+        }
+        UserPreferences.setRfedBackupBrought(context, BackupRules.Brought(node, System.currentTimeMillis(), lists))
+    }
+
+    /**
+     * The backup, when one is wanted: the user's choice, else the automatic
+     * one, made now from the nodes heard in this run when none is kept; with
+     * none heard yet, the first such announce makes it ([onNodeHeard]).
+     */
+    private fun wantBackup(app: RetichatApp): String? {
+        if (!UserPreferences.isRfedBackupOn(app)) return null
+        backup(app)?.let { return it }
+        val pick = choice.choose(home(app)) ?: run {
+            if (!waitingForAnnounce) Log.i(TAG, "a backup node is wanted and none is heard yet: the first announce of one makes the choice")
+            waitingForAnnounce = true
+            return null
+        }
+        waitingForAnnounce = false
+        UserPreferences.setRfedBackupAuto(app, pick)
+        Log.i(TAG, "the backup node chosen: ${pick.take(8)}, ${choice.hops(pick)?.let { "$it hop(s)" } ?: "no path held"}")
+        publishState(app)
+        return pick
+    }
+
+    /** Each node's rfed.link announce heard (app-links rfed_app::on_node_heard), once a process. */
+    private fun listen(app: RetichatApp) {
+        if (listening) return
+        listening = true
+        if (!RfedProtocol.onNodeHeard { json -> onNodeHeard(app, json) }) {
+            listening = false
+            Log.w(TAG, "the nodes' announces are not heard: ${com.newendian.retichat.bridge.RetichatBridge.lastError()}")
+        }
+    }
+
+    /**
+     * A node's announce: kept for the automatic choice; home's, while the
+     * backup is activated, links home again (plan §7: "each time it hears the
+     * home node's announce"), and its hello's answer brings the device back.
+     */
+    private fun onNodeHeard(app: RetichatApp, json: String) {
+        val o = runCatching { JSONObject(json) }.getOrNull() ?: return
+        val node = o.optString("node").lowercase().takeIf { it.length == 32 } ?: return
+        val hops = if (!o.has("hops") || o.isNull("hops")) null else o.optInt("hops")
+        choice.heard(node, hops, backup = o.optBoolean("backup"), usable = o.optBoolean("usable"))
+        val home = home(app)
+        if (node == home && activated(app) && StackRuntime.isReady) scope.launch { RfedLink.ensure(app, home) }
+        if (waitingForAnnounce && choice.qualifies(node, home)) inStep(app, "the first node heard that may be the backup")
+    }
+
+    // ── Giving up a node (plan §7, "Giving up a node") ──
+
+    /**
+     * Give [nodeHex] up: a hello there as it was ([hello]), what waits pulled,
+     * then `/forget` (RfedHello, [BackupRules.Role.GIVING_UP]). A refused hello
+     * ([refused]: already refused) has `/forget` said in its place on a link
+     * of its own (§3.1 rule 5, §3.6). A node that cannot be linked keeps
+     * nothing for long: what the device has there ends by itself (§10).
+     */
+    internal suspend fun giveUp(app: RetichatApp, nodeHex: String, hello: BackupRules.Hello, refused: Boolean = false, why: String) {
+        val node = RfedLink.normal(nodeHex)
+        if (node == home(app) || node == backup(app)) return
+        if (givingUp.putIfAbsent(node, hello) != null) return
+        try {
+            Log.i(TAG, "${node.take(8)} given up ($why): ${if (refused) "/forget" else "a hello as it was there, what waits pulled, then /forget"}")
+            val said = if (refused) RfedHello.Said.Refused("no_backup") else RfedHello.say(app, node)
+            when (said) {
+                RfedHello.Said.Ran -> Unit
+                is RfedHello.Said.Refused -> {
+                    givingUp[node] = BackupRules.Hello.NONE
+                    forget(app, node)
+                }
+                else -> Log.i(TAG, "${node.take(8)} cannot be linked: what this device has there ends by itself (§10)")
+            }
+        } finally {
+            givingUp.remove(node)
+            RfedLink.drop(node)
+        }
+    }
+
+    /** `/forget` at [nodeHex] (§3.6): everything this device has registered there ends. */
+    suspend fun forget(app: RetichatApp, nodeHex: String): Boolean {
+        val node = RfedLink.normal(nodeHex)
+        val data = RfedProtocol.request(mapOf("path" to "/forget")) ?: return false
+        val answer = RfedLink.request(app, node, "/forget", data)
+        val (ok, reason) = RfedProtocol.accepted("/forget", answer)
+        Log.i(TAG, "/forget at ${node.take(8)}: ${if (ok) "forgotten" else "not answered true (${reason ?: "no answer"})"}")
+        if (ok) RfedNotifyRegistrar.forgotten(node)
+        return ok
+    }
+
+    // ── Settings (plan §7, "Settings") ──
+
+    /** What Apply may change: home, the backup, the switch, and whether the backup was activated. */
+    data class Snapshot(val home: String, val backup: String?, val on: Boolean, val activated: Boolean)
+
+    fun snapshot(context: Context): Snapshot =
+        Snapshot(home(context), backup(context), UserPreferences.isRfedBackupOn(context), activated(context))
+
+    /**
+     * Settings' Apply changed home or the backup ([before]: as they were),
+     * after the restart there is one: a home given up and a backup given up
+     * are each linked with their hello as it was, what waits pulled, then
+     * `/forget`; the backup now chosen is brought in step.
+     */
+    suspend fun applied(app: RetichatApp, before: Snapshot) {
+        val home = home(app)
+        val backup = backup(app)
+        val gone = before.backup?.takeIf { it != backup && it != home }
+        if (gone != null && before.activated) {
+            UserPreferences.setRfedBackupActivated(app, false)
+            homeBack = false
+        }
+        publishState(app)
+        if (before.home != home && before.home != backup) {
+            giveUp(app, before.home, BackupRules.Hello.ACTIVE, why = "another home node chosen")
+        }
+        if (gone != null) {
+            giveUp(app, gone, BackupRules.Hello(active = before.activated),
+                why = if (!UserPreferences.isRfedBackupOn(app)) "backup switched off" else "another backup node chosen")
+        }
+        inStep(app, "Settings changed")
+    }
+
+    // ── The stack ──
+
+    /** The stack stopped: what this run was doing ends with it; what is kept stays. */
+    fun onStackStopped() {
+        homeBack = false
+        over = null
+        wokenBy = null
+    }
+
+    /** What Settings shows, read now (its card, when it opens). */
+    fun showState(context: Context) = publishState(context)
+
+    private fun publishState(context: Context) {
+        val backup = backup(context)
+        val inUse = backup?.takeIf { nodeInUse(context) == it }
+        _state.value = State(inUse = inUse, automatic = UserPreferences.getRfedBackupAuto(context).ifEmpty { null })
+    }
+}
+
+/**
+ * The rules [RfedBackup] goes by, with no Android and no JNI, so that
+ * RfedBackupTest can check them (RFed-spec-next `RFed.md` §7; the plan's §7,
+ * "How each client does it").
+ */
+internal object BackupRules {
+
+    /** What was brought to the backup is brought again once that hello is a day old (plan §7, "In step"). */
+    const val DAY_MS = 24 * 3600 * 1000L
+
+    private fun hex32(text: String): String? =
+        text.trim().lowercase().takeIf { it.length == 32 && it.all { c -> c in '0'..'9' || c in 'a'..'f' } }
+
+    /** The backup node: the user's choice, else the automatic one; never home; none while backup is off (§7.3). */
+    fun backupOf(on: Boolean, chosen: String, automatic: String, home: String): String? {
+        if (!on) return null
+        val h = home.trim().lowercase()
+        return hex32(chosen)?.takeIf { it != h } ?: hex32(automatic)?.takeIf { it != h }
+    }
+
+    /** The node in use (plan §7): the backup while it is activated and home has not answered since, else home. */
+    fun inUseOf(home: String, backup: String?, activated: Boolean, homeBack: Boolean): String =
+        if (backup != null && activated && !homeBack) backup else home
+
+    /**
+     * The `since` of the hello that activates the backup (§3.2, §7.3): the
+     * seconds since the device last heard from home, rounded up so that
+     * nothing that arrived since is left out; null when it never has (§7.2:
+     * nil queues nothing).
+     */
+    fun since(nowMs: Long, homeHeardAtMs: Long): Long? =
+        if (homeHeardAtMs <= 0L) null else maxOf(0L, (nowMs - homeHeardAtMs + 999L) / 1000L)
+
+    /** What came of a hello (§3.2), as RfedHello.say tells it. */
+    enum class Outcome {
+        /** Answered `[true, ...]`. */
+        ACCEPTED,
+
+        /** Answered `[false, reason]`: an answer, so the node is up (plan §7, "Over"). */
+        REFUSED,
+
+        /** No answer: the link never came up, or closed before the hello was answered. */
+        NOT_MADE,
+    }
+
+    /** [answered]: the node's answer came (app-links tells a link that ended first as the reason "no answer"). */
+    fun outcomeOf(answered: Boolean, ok: Boolean, reason: String?): Outcome = when {
+        !answered || (!ok && reason == "no answer") -> Outcome.NOT_MADE
+        ok -> Outcome.ACCEPTED
+        else -> Outcome.REFUSED
+    }
+
+    /** What follows home's hello at a start or a wake (plan §7, "Over"). */
+    enum class AfterHome {
+        /** Home answered, accepted or refused: home is up. */
+        NOTHING,
+
+        /** Home cannot be linked and the backup is activated: the backup, the node in use, is linked. */
+        BACKUP_IN_USE,
+
+        /** Home cannot be linked: the switch over, when a backup is known. */
+        OVER,
+    }
+
+    fun afterHome(outcome: Outcome, activated: Boolean, backupKnown: Boolean): AfterHome = when {
+        outcome != Outcome.NOT_MADE -> AfterHome.NOTHING
+        activated && backupKnown -> AfterHome.BACKUP_IN_USE
+        else -> AfterHome.OVER
+    }
+
+    /** What a hello at a node starts (RfedHello's run); [holdsLists]: the node holds this device's lists (§7.1). */
+    enum class Role(val said: String, val holdsLists: Boolean) {
+        /** Home: the whole run (§3.2). */
+        HOME(" (home)", true),
+
+        /** The backup while it is activated, the node in use: the whole run. */
+        IN_USE(" (the backup, in use)", true),
+
+        /** The backup kept in step: the differences, nothing pulled. */
+        IN_STEP(" (the backup, in step)", true),
+
+        /** The backup on the way back home: what waits pulled. */
+        BACK(" (the backup, back home)", true),
+
+        /** A node given up: what waits pulled, then /forget. */
+        GIVING_UP(" (given up)", false),
+
+        /** Any other node, a channel's own: its channels there, as before. */
+        OTHER("", false),
+    }
+
+    fun roleOf(node: String, home: String, backup: String?, activated: Boolean, homeBack: Boolean, givingUp: Boolean): Role = when {
+        givingUp -> Role.GIVING_UP
+        node == home -> Role.HOME
+        node == backup -> when {
+            !activated -> Role.IN_STEP
+            homeBack -> Role.BACK
+            else -> Role.IN_USE
+        }
+        else -> Role.OTHER
+    }
+
+    /**
+     * The hello a link to a node says after its identify (§3.1, §3.2):
+     * [active] or silent, and [since] only with the hello that activates the
+     * backup; [none] for no hello at all, on a link that says `/forget` in its
+     * place once the node refused the hello (§3.1 rule 5).
+     */
+    data class Hello(val active: Boolean, val since: Long? = null, val none: Boolean = false) {
+        companion object {
+            val ACTIVE = Hello(true)
+            val SILENT = Hello(false)
+            val NONE = Hello(active = false, none = true)
+        }
+    }
+
+    /**
+     * [givingUp]: the hello said at a node being given up; [over]: the switch
+     * over to this node is under way, its hello carrying [overSince];
+     * [woken]: a wake named this node.
+     */
+    fun helloOf(
+        node: String,
+        backup: String?,
+        activated: Boolean,
+        homeBack: Boolean,
+        givingUp: Hello?,
+        over: Boolean,
+        overSince: Long?,
+        woken: Boolean,
+    ): Hello = when {
+        givingUp != null -> givingUp
+        // Home and every other node serve the device (§7.1).
+        node != backup -> Hello.ACTIVE
+        over -> Hello(true, overSince)
+        homeBack -> Hello.SILENT
+        woken -> Hello.ACTIVE
+        else -> Hello(activated)
+    }
+
+    /**
+     * The lists a node holds for this device, in one form whatever their
+     * order: the channels with their wake flags, the Distros, the relays
+     * (§3.2, lists 1 to 3).
+     */
+    fun lists(channels: List<Pair<String, Boolean>>, distros: List<String>, relays: List<Pair<String, String?>>): String =
+        (channels.map { "c ${it.first.lowercase()} ${it.second}" } +
+            distros.map { "d ${it.lowercase()}" } +
+            relays.map { "r ${it.first.lowercase()} ${it.second?.lowercase() ?: "-"}" })
+            .sorted().joinToString(";")
+
+    /** What was last brought to the backup: the node, that hello's time, the lists (plan §7, "Kept across restarts"). */
+    data class Brought(val node: String, val atMs: Long, val lists: String) {
+        fun written(): String = "$node|$atMs|$lists"
+
+        companion object {
+            fun read(text: String?): Brought? {
+                val parts = text?.split("|", limit = 3) ?: return null
+                if (parts.size != 3) return null
+                return Brought(parts[0], parts[1].toLongOrNull() ?: return null, parts[2])
+            }
+        }
+    }
+
+    /** Whether the backup is due to be brought in step: nothing brought there yet, the lists differ, or that hello is a day old or more. */
+    fun inStepDue(backup: String, lists: String, brought: Brought?, nowMs: Long): Boolean =
+        brought == null || brought.node != backup || brought.lists != lists || nowMs - brought.atMs >= DAY_MS
+}
+
+/**
+ * The nodes heard in this run, for the automatic choice of the backup (§7.3;
+ * plan §7): among the version-3 nodes whose `rfed.link` announce says backup,
+ * other than home, the fewest hops (a node with no path held last), then the
+ * first heard. A node that answered `no_backup` is not chosen again in this
+ * run. Pure, for RfedBackupTest.
+ */
+internal class BackupChoice {
+    private class Heard(val order: Long, val hops: Int?, val backup: Boolean, val usable: Boolean)
+
+    private val heard = HashMap<String, Heard>()
+    private val refused = HashSet<String>()
+    private var next = 0L
+
+    /** [node]'s announce heard: [hops] null when no path is held, [usable] for version 3 (§2). */
+    @Synchronized
+    fun heard(node: String, hops: Int?, backup: Boolean, usable: Boolean) {
+        val key = node.lowercase()
+        heard[key] = Heard(heard[key]?.order ?: next++, hops, backup, usable)
+    }
+
+    /** [node] answered `no_backup` (§7.1). */
+    @Synchronized
+    fun refused(node: String) {
+        refused.add(node.lowercase())
+    }
+
+    /** Whether [node] may be the backup of a device whose home is [home]. */
+    @Synchronized
+    fun qualifies(node: String, home: String): Boolean {
+        val key = node.lowercase()
+        val h = heard[key] ?: return false
+        return h.usable && h.backup && key != home.lowercase() && key !in refused
+    }
+
+    /** The nearest node that qualifies, or null when none does. */
+    @Synchronized
+    fun choose(home: String): String? =
+        heard.keys.filter { qualifies(it, home) }
+            .minWithOrNull(compareBy<String>({ heard.getValue(it).hops ?: Int.MAX_VALUE }, { heard.getValue(it).order }))
+
+    @Synchronized
+    fun hops(node: String): Int? = heard[node.lowercase()]?.hops
+}

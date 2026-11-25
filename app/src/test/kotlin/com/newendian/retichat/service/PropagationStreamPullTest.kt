@@ -31,16 +31,18 @@ class PropagationStreamPullTest {
     fun aFreshLinksHelloIsFollowedByThePullOfWhatWaits() {
         val link = src("RfedLink.kt")
         val ensure = link.substringAfter("suspend fun ensure(").substringBefore("    /**")
+        assertTrue("the hello is set before each new link opens", ensure.contains("if (!applyHello(app, node, dest)) {"))
         assertTrue(
-            "the hello is said on each new link, and its answer taken",
-            ordered(ensure, "RfedProtocol.setHello(dest, active = true, since = null) { json ->", "scope.launch { helloAnswered(app, node, json) }"),
+            "and its answer taken",
+            link.substringAfter("private fun applyHello(").substringBefore("    /**").contains("{ json -> heardHello(app, node, json) }") &&
+                link.substringAfter("private fun heardHello(").substringBefore("    /**").contains("scope.launch { helloAnswered(app, node, answer, waits) }"),
         )
         val answered = link.substringAfter("private suspend fun helloAnswered(").substringBefore("    /**")
-        assertTrue("an accepted hello's answer is run", ordered(answered, "hellos[node] = answer", "RfedHello.take(app, node, answer)"))
+        assertTrue("an accepted hello's answer is run", ordered(answered, "hellos[node] = answer", "RfedHello.take(app, node, answer, waits.map { it.ran })"))
         val run = src("RfedHello.kt").substringAfter("private suspend fun run(")
         assertTrue(
-            "the Distro's queue is pulled when the answer says it waits",
-            run.contains("if (first.pullDistros) {\n            val pulled = RfedDistroClient.pull(app)"),
+            "the Distro's queue is pulled when the answer says it waits (not at the backup kept in step, RFed.md §7)",
+            run.contains("if (pulls && first.pullDistros) {\n            val pulled = RfedDistroClient.pull(app, node)"),
         )
         assertFalse("no stream is opened", src("PropagationStream.kt").contains("\"/propagation/stream/open\""))
     }

@@ -43,19 +43,19 @@ class DistroFirstResubscribeTest {
             "the Distro's registration and queue first, then the relays and LXMF, then the channels, reckoned again after the queue",
             ordered(
                 run,
-                "val first = after(app, node, home, hello) ?: return",
-                "RfedDistroClient.atHello(app, node, listed, first.unregisterDistros)",
-                "if (first.pullDistros) {",
-                "RfedDistroClient.pull(app)",
+                "val first = after(app, node, role, hello) ?: return",
+                "RfedDistroClient.atHello(app, node, listedDistros(hello), first.unregisterDistros)",
+                "if (pulls && first.pullDistros) {",
+                "RfedDistroClient.pull(app, node)",
                 "RfedNotifyRegistrar.atHello(app, node, first.registerRelays, first.unregisterRelays)",
                 "PropagationSync.runOnce(app)",
-                "val now = after(app, node, home, hello) ?: return",
-                "for (channel in now.unsubscribe) app.rfedChannelClient.unsubscribeListed(channel, node)",
-                "for ((channel, _) in now.subscribe) app.rfedChannelClient.subscribeListed(channel, node)",
-                "app.rfedChannelClient.pullListed(channel)",
+                "val now = after(app, node, role, hello) ?: return",
+                "for (channel in now.unsubscribe) ok = app.rfedChannelClient.unsubscribeListed(channel, node) && ok",
+                "for ((channel, _) in now.subscribe) ok = app.rfedChannelClient.subscribeListed(channel, node) && ok",
+                "app.rfedChannelClient.pullListed(channel, node)",
             ),
         )
-        assertFalse("no channel is subscribed before the Distro's queue", run.substringBefore("RfedDistroClient.pull(app)").contains("subscribeListed("))
+        assertFalse("no channel is subscribed before the Distro's queue", run.substringBefore("RfedDistroClient.pull(app, node)").contains("subscribeListed("))
         // The differences are this device's channels now against the hello's list (app-links
         // rfed_app::after_hello): a channel a sibling's leave took off this device is not
         // among them, so it is never subscribed again.
@@ -68,13 +68,13 @@ class DistroFirstResubscribeTest {
     fun aHelloWaitsForTheStackAndRunsOneAtATimeOnANode() {
         // The registrations a run compares with are the stack's.
         val hello = src("service/RfedHello.kt")
-        val take = hello.substringAfter("fun take(app: RetichatApp, node: String, answer: JSONObject) {").substringBefore("    /**")
-        assertTrue(ordered(take, "if (!StackRuntime.isReady || node in running) {", "waiting[node] = answer"))
+        val take = hello.substringAfter("fun take(app: RetichatApp, node: String, answer: JSONObject, ran: List<CompletableDeferred<Unit>> = emptyList()) {").substringBefore("    /**")
+        assertTrue(ordered(take, "if (!StackRuntime.isReady || node in running) {", "waiting[node] = Pending(answer, (parked?.ran.orEmpty() + ran).toMutableList())"))
         assertTrue(
             "a hello accepted during a run is run after it, on the node's held link",
-            ordered(take, "RfedLink.holding(node) { run(app, node, hello) }", "val more = waiting.remove(node)"),
+            ordered(take, "RfedLink.holding(node) { run(app, node, pending.answer) }", "val more = waiting.remove(node)"),
         )
-        assertTrue(hello.substringAfter("fun onStackReady(app: RetichatApp) {").substringBefore("    /**").contains("take(app, node, answer)"))
+        assertTrue(hello.substringAfter("fun onStackReady(app: RetichatApp) {").substringBefore("    /**").contains("take(app, node, pending.answer, pending.ran)"))
         val start = src("service/StackRuntime.kt").substringAfter("private suspend fun startIfNeeded(")
         assertTrue("the answers that waited run once the start has finished", ordered(start, "isReady = ok", "deferred.complete(ok)", "RfedHello.onStackReady(app)"))
     }
@@ -85,17 +85,18 @@ class DistroFirstResubscribeTest {
         // and hold every collection (RfedHello.collect waits for the run's end). An Error
         // counts as well: a stale .so throws UnsatisfiedLinkError (10-19).
         val take = src("service/RfedHello.kt")
-            .substringAfter("fun take(app: RetichatApp, node: String, answer: JSONObject) {").substringBefore("    /**")
+            .substringAfter("fun take(app: RetichatApp, node: String, answer: JSONObject, ran: List<CompletableDeferred<Unit>> = emptyList()) {")
+            .substringBefore("    /**")
         assertTrue(
-            "an error in a run is said, cancellation passes, and the next hello still runs",
+            "an error in a run is said, cancellation passes, the run's waits end, and the next hello still runs",
             ordered(
-                take, "RfedLink.holding(node) { run(app, node, hello) }", "catch (e: CancellationException)", "throw e",
-                "catch (e: Throwable)", "Log.e(", "val more = waiting.remove(node)",
+                take, "RfedLink.holding(node) { run(app, node, pending.answer) }", "catch (e: CancellationException)", "throw e",
+                "catch (e: Throwable)", "Log.e(", "pending.ran.forEach { it.complete(Unit) }", "val more = waiting.remove(node)",
             ),
         )
         assertTrue(
             "a run cut short takes its node out of running and ends the waits for it",
-            ordered(take, "} finally {", "if (!finished)", "running.remove(node)", "runEnded.remove(node)", "it.complete(Unit)"),
+            ordered(take, "} finally {", "if (!finished)", "running.remove(node)", "waiting.remove(node)", "parked?.ran?.forEach { it.complete(Unit) }"),
         )
     }
 
@@ -130,12 +131,12 @@ class DistroFirstResubscribeTest {
         assertTrue(ordered(reconfigure, "if (RfedLink.holdsNoLink(node)) continue", "RfedLink.ensure(app, node)"))
         assertFalse("no 5 s wait for RFed at the start", channels.contains("waitForRfedReachable(timeoutMs = 5_000L)"))
         val ensure = src("service/RfedLink.kt").substringAfter("suspend fun ensure(").substringBefore("    /**")
-        assertTrue("every new link says the hello", ensure.contains("RfedProtocol.setHello(dest, active = true, since = null)"))
+        assertTrue("every new link says the hello", ensure.contains("if (!applyHello(app, node, dest)) {"))
         val hello = src("service/RfedHello.kt")
-        val collect = hello.substringAfter("suspend fun collect(app: RetichatApp, nodeHex: String) {").substringBefore("    private fun done(")
+        val say = hello.substringAfter("suspend fun say(app: RetichatApp, nodeHex: String): Said {").substringBefore("    // ──")
         assertTrue(
             "a wake says it again on a link that is up, or opens one",
-            ordered(collect, "RfedLink.isActive(node) -> if (!RfedProtocol.helloAgain(dest)) done(node)", "RfedLink.ensure(app, node) == null -> done(node)"),
+            ordered(say, "RfedLink.isActive(node) -> RfedLink.sayAgain(app, node)", "else -> RfedLink.ensure(app, node) != null"),
         )
         val run = hello.substringAfter("private suspend fun run(").substringBefore("    /**")
         assertTrue("over a slow route only the channels with push on are pulled", run.contains("if (slow && !UserPreferences.isChannelPushEnabled(app, channel)) continue"))
@@ -199,7 +200,7 @@ class DistroFirstResubscribeTest {
         val lock = body.indexOf("pullLock.withLock {")
         assertTrue(lock >= 0)
         assertTrue("every round, and the handling of its blobs, is inside the lock", body.indexOf("DistroPullRounds.drain(") > lock)
-        assertTrue(client.contains("suspend fun pull(context: Context): Int = pullOutcome(context).blobs"))
+        assertTrue(client.contains("suspend fun pull(context: Context, node: String? = null): Int = pullOutcome(context, node).blobs"))
     }
 
     @Test
@@ -226,7 +227,7 @@ class DistroFirstResubscribeTest {
         assertTrue(ordered(
             announce,
             "val (ok, reason) = RfedProtocol.accepted(\"/distro/announce\", resp)",
-            "val said = \"Distro announce: \${reason ?: \"no answer\"}\"",
+            "val said = \"Distro announce at \${node.take(8)}: \${reason ?: \"no answer\"}\"",
             "Log.w(TAG, said)",
         ))
         assertTrue(client.contains("return@withContext fail(\"registration: \${reason ?: \"no answer\"}\")"))

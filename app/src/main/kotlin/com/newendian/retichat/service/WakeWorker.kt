@@ -24,8 +24,9 @@ import kotlinx.coroutines.withTimeoutOrNull
  *      daemon's first refresh sweep), which starts the 30-min period per
  *      interface; later up-edges inside that period stay quiet.
  *   2. Open the push's wake with the alias, and act only on one that names
- *      this device's node; then the home node's hello says what waits, and
- *      RfedHello pulls it: the Distro queue, LXMF, the channels.
+ *      this device's home or backup node; then that node's hello says what
+ *      waits, and RfedHello pulls it: the Distro queue, LXMF, the channels
+ *      (RfedBackup.collect: home cannot be linked, the backup).
  *   4. [StackRuntime.release] — exactly once, on every path. The stack
  *      stays up (D7): a wake finishing never stops it.
  *
@@ -105,29 +106,33 @@ class WakeWorker(
                 // RFed-spec-next RFed.md §6.3, §6.4: the push carries the wake,
                 // encrypted to this device's alias; opened, it names the node,
                 // the message and, for a channel's post, the channel. A device
-                // acts on no wake that names no node of its own.
-                val home = UserPreferences.getEffectiveRfedNodeIdentityHash(applicationContext)
+                // acts on no wake that names no node of its own: its home node
+                // or its backup node (§7.3).
+                var named: String? = null
                 inputData.getString(KEY_WAKE)?.let { wake64 ->
                     val encrypted = runCatching { android.util.Base64.decode(wake64, android.util.Base64.DEFAULT) }.getOrNull()
                     val alias = RfedNotifyRegistrar.aliasHandle
-                    val homes = listOfNotNull(RfedLink.destHash(home))
+                    val homes = RfedBackup.wakeNodes(applicationContext)
                     val opened = if (encrypted != null && alias != 0L) RfedProtocol.openWake(alias, encrypted, homes) else null
                     val wake = opened?.toString()?.let { MeshWake.parse(it) }
+                    named = wake?.let { RfedBackup.nodeNamed(applicationContext, it.node) }
                     when {
                         wake == null -> Log.i(TAG, "wake $id: the push's wake did not open with the alias; collecting all the same")
-                        !wake.namesHome -> {
+                        named == null -> {
                             Log.i(TAG, "wake $id: the wake names a node this device does not use: not acted on")
                             return@wake
                         }
-                        else -> Log.i(TAG, "wake $id: from ${wake.node.joinToString("") { "%02x".format(it) }.take(8)}" +
+                        else -> Log.i(TAG, "wake $id: from ${named?.take(8)}" +
                             (wake.channel?.let { " for channel ${it.joinToString("") { b -> "%02x".format(b) }.take(8)}" } ?: ""))
                     }
                 }
 
-                // The hello on the home node's link says what waits, and RfedHello
-                // pulls it in James's order (2026-11-05: "distro and propagation
-                // should be first"): the Distro queue, LXMF, then the channels.
-                RfedHello.collect(app, home)
+                // The hello at the node the wake names, home or the backup,
+                // says what waits, and RfedHello pulls it in James's order
+                // (2026-11-05: "distro and propagation should be first"): the
+                // Distro queue, LXMF, then the channels. Home is linked again
+                // at each wake, and when it cannot be, the backup (§7.3).
+                RfedBackup.collect(app, named, "wake $id")
             }
             if (!inBudget) Log.w(TAG, "WakeWorker exceeded ${BUDGET_MS}ms budget")
         } finally {

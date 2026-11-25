@@ -345,9 +345,18 @@ class RfedChannelClient(
         NetworkMonitor.addOnAvailableListener(networkListener)
     }
 
-    /** [identityHashHex] lowercased when it names an RFed node rfed.link can reach, else null. */
+    /**
+     * The node that serves a channel kept at [identityHashHex], lowercased,
+     * when rfed.link can reach it, else null: a channel joined at home is
+     * served by the node in use, the backup while it is activated (RFed.md
+     * §7.3, RfedBackup.serving).
+     */
     private fun linkNode(identityHashHex: String): String? =
-        identityHashHex.lowercase().takeIf { RfedLink.destHash(it) != null }
+        RfedBackup.serving(appContext, identityHashHex).takeIf { RfedLink.destHash(it) != null }
+
+    /** The node serving [channel] ([linkNode]), or its own when none can be reached. */
+    private fun servedBy(channel: ChannelEntity): String =
+        linkNode(channel.rfedNodeIdentityHashHex) ?: channel.rfedNodeIdentityHashHex.lowercase()
 
     private val app: RetichatApp
         get() = appContext.applicationContext as RetichatApp
@@ -421,6 +430,8 @@ class RfedChannelClient(
             channelDao.upsert(entity)
             reconfigureChannelStreams()
             if (existing == null) recordUsersAction(DistroChannelSync.OP_JOIN, entity)
+            // The backup holds the channel too (RFed.md §7.1; plan §7, "In step").
+            RfedBackup.registrationsChanged(app, "a channel joined")
             JoinResult.Joined(entity)
         }
 
@@ -465,6 +476,8 @@ class RfedChannelClient(
         channelDao.deleteById(channelId)
         UserPreferences.setChannelNotificationsEnabled(appContext, channelId, false)
         UserPreferences.setChannelPushEnabled(appContext, channelId, false)
+        // The backup leaves it too (RFed.md §7.1; plan §7, "In step").
+        RfedBackup.registrationsChanged(app, "a channel left")
         channelStreamMutex.withLock {
             openedChannelStreamIds.remove(channelId.lowercase())
         }
@@ -579,6 +592,7 @@ class RfedChannelClient(
                 applied = "joined"
                 reconfigureChannelStreams()
                 scope.launch(Dispatchers.IO) { subscribeStoredChannel(entity) }
+                RfedBackup.registrationsChanged(app, "a channel joined on another device")
             }
         } else if (change.op == DistroChannelSync.OP_LEAVE && held != null) {
             leaveHere(held)
@@ -628,11 +642,12 @@ class RfedChannelClient(
         setWakeFlag(channelHashHex)
     }
 
-    /** Subscribing again with the push setting changes the wake flag at the node (§4.1). */
+    /** Subscribing again with the push setting changes the wake flag at the node (§4.1); the backup follows in step (§7.1). */
     private suspend fun setWakeFlag(channelHashHex: String): Boolean {
         val identityHandle = StackRuntime.identityHandle
         if (identityHandle == 0L) return false
         val channel = channelDao.findById(channelHashHex.lowercase()) ?: return false
+        RfedBackup.registrationsChanged(app, "a channel's wake flag")
         val channelHashBytes = FcmTokenRegistrar.hexToBytes(channel.id) ?: return false
         val rfedNode = linkNode(channel.rfedNodeIdentityHashHex) ?: return false
         return runCatching { subscribeOnServer(channelHashBytes, rfedNode, identityHandle) }
@@ -648,6 +663,16 @@ class RfedChannelClient(
         val rows = org.json.JSONArray()
         for (channel in channelDao.activeChannels()) {
             if (RfedLink.normal(channel.rfedNodeIdentityHashHex) != node) continue
+            rows.put(org.json.JSONArray().put(channel.id.lowercase())
+                .put(UserPreferences.isChannelPushEnabled(appContext, channel.id)))
+        }
+        rows
+    }
+
+    /** Every channel this device has, wherever it was joined, each with its wake flag: what it may still want from a node it leaves (RfedBackup.everything). */
+    suspend fun allRegistrations(): org.json.JSONArray = withContext(Dispatchers.IO) {
+        val rows = org.json.JSONArray()
+        for (channel in channelDao.activeChannels()) {
             rows.put(org.json.JSONArray().put(channel.id.lowercase())
                 .put(UserPreferences.isChannelPushEnabled(appContext, channel.id)))
         }
@@ -674,26 +699,32 @@ class RfedChannelClient(
         ok
     }
 
-    /** The posts the hello says wait under a channel this device has (§3.2, list 4), page after page while more wait. */
-    suspend fun pullListed(channelHex: String) {
+    /**
+     * The posts the hello of [nodeHex] says wait under a channel this device
+     * has (§3.2, list 4), pulled there page after page while more wait: at
+     * home, at the backup (§7.3), or at a node given up.
+     */
+    suspend fun pullListed(channelHex: String, nodeHex: String) {
         val channel = channelDao.findById(channelHex.lowercase()) ?: return
-        pullPages(listOf(channel), "the hello listed")
+        pullPages(listOf(channel), "the hello listed", atNode = RfedLink.normal(nodeHex))
     }
 
     /**
      * §11.1: a channel on a node that announces an old version moves to this
      * device's node, where the transition sync brings its posts (§11.2; the
-     * plan's §5, "Their channels"). Its node is changed here only, and the
-     * home node's hello subscribes it there.
+     * plan's §5, "Their channels"). So does a channel on a home node the user
+     * gave up in Settings ([why]): that node is told to forget this device
+     * (§7.3). Its node is changed here only, and the home node's hello
+     * subscribes it there.
      */
-    suspend fun moveChannels(offOldNode: String) = withContext(Dispatchers.IO) {
+    suspend fun moveChannels(offOldNode: String, why: String = "on the old-version node") = withContext(Dispatchers.IO) {
         val old = RfedLink.normal(offOldNode)
         val home = RfedLink.normal(UserPreferences.getEffectiveRfedNodeIdentityHash(appContext))
         if (old == home) return@withContext
         val moving = channelDao.activeChannels().filter { RfedLink.normal(it.rfedNodeIdentityHashHex) == old }
         if (moving.isEmpty()) return@withContext
         for (channel in moving) channelDao.upsert(channel.copy(rfedNodeIdentityHashHex = home))
-        Log.i(TAG, "${moving.size} channel(s) on the old-version node ${old.take(8)} moved to this device's node ${home.take(8)}")
+        Log.i(TAG, "${moving.size} channel(s) $why ${old.take(8)} moved to this device's node ${home.take(8)}")
         reconfigureChannelStreams()
         RfedLink.destHash(home)?.let { dest -> if (RfedLink.isActive(home)) RfedProtocol.helloAgain(dest) }
     }
@@ -726,7 +757,7 @@ class RfedChannelClient(
      */
     private suspend fun reconfigureChannelStreams() = withContext(Dispatchers.IO) {
         if (StackRuntime.identityHandle == 0L) return@withContext
-        val nodes = channelDao.activeChannels().map { RfedLink.normal(it.rfedNodeIdentityHashHex) }.toSet()
+        val nodes = channelDao.activeChannels().map { servedBy(it) }.toSet()
         for (node in nodes) {
             if (RfedLink.holdsNoLink(node)) continue
             RfedLink.ensure(app, node)
@@ -823,7 +854,7 @@ class RfedChannelClient(
             pending = { if (!started() || !NetworkMonitor.isOnline.value) emptyList() else channelDao.queuedOutboundMessages() },
         ) { rows ->
             Log.i(TAG, "SEND: releasing ${rows.size} queued post(s)")
-            RfedLink.holding(channelDao.activeChannels().map { it.rfedNodeIdentityHashHex }) { for (row in rows) {
+            RfedLink.holding(channelDao.activeChannels().map { servedBy(it) }) { for (row in rows) {
                 val channel = channelDao.findById(row.channelId)
                 if (channel == null) {
                     Log.w(TAG, "SEND: queued ${row.id} has no channel ${row.channelId} — failed")
@@ -865,7 +896,7 @@ class RfedChannelClient(
             return true
         }
         Log.w(TAG, "SEND held: $optimisticId queued until rfed.link is up, then sent again as the same post")
-        RfedLink.ensure(app, channel.rfedNodeIdentityHashHex)
+        RfedLink.ensure(app, servedBy(channel))
         return true
     }
 
@@ -966,7 +997,7 @@ class RfedChannelClient(
                 return false
             }
 
-            val costTried = RfedLink.postCost(liveChannel.rfedNodeIdentityHashHex)
+            val costTried = RfedLink.postCost(servedBy(liveChannel))
             when (trySend(liveChannel, packed, content, optimisticId, postingHex, postName)) {
                 SendOutcome.SENT -> return releaseAfterSent()
                 // No answer is not a refusal (James, 2026-10-30): rfed may
@@ -989,7 +1020,7 @@ class RfedChannelClient(
                 // it. At the same cost it would only be refused again.
                 SendOutcome.REFUSED -> Unit
             }
-            if (RfedLink.postCost(liveChannel.rfedNodeIdentityHashHex) == costTried) {
+            if (RfedLink.postCost(servedBy(liveChannel)) == costTried) {
                 Log.w(TAG, "SEND refused at the node's cost ${costTried ?: "none"}: not sent again")
                 channelDao.updateMessageSendState(optimisticId, ChannelMessageEntity.SEND_STATE_FAILED)
                 return false
@@ -1303,7 +1334,7 @@ class RfedChannelClient(
 
     /** The cost of a post at the channel's node, from its announce (§2). */
     private suspend fun refreshStampCost(channel: ChannelEntity): Int? = withContext(Dispatchers.IO) {
-        val fresh = RfedLink.postCost(channel.rfedNodeIdentityHashHex)
+        val fresh = RfedLink.postCost(servedBy(channel))
         channelDao.updateStampCost(channel.id, fresh)
         fresh
     }
@@ -1314,14 +1345,15 @@ class RfedChannelClient(
      * Drain a single page from the rfed delivery queue. Returns
      * `Pair(blobsDispatched, morePending)`.
      */
-    suspend fun pullDeferred(channel: ChannelEntity): Pair<Int, Boolean> =
+    suspend fun pullDeferred(channel: ChannelEntity, atNode: String? = null): Pair<Int, Boolean> =
         withContext(Dispatchers.IO) {
             val identityHandle = StackRuntime.identityHandle
             if (identityHandle == 0L) return@withContext 0 to false
             val channelKey = pullStateKey(channel)
             val channelHashBytes = FcmTokenRegistrar.hexToBytes(channel.id)
                 ?: return@withContext 0 to false
-            val rfedNode = linkNode(channel.rfedNodeIdentityHashHex) ?: return@withContext 0 to false
+            // At the node a hello listed it waiting at (§3.2, §7.3), else the node serving the channel.
+            val rfedNode = atNode ?: linkNode(channel.rfedNodeIdentityHashHex) ?: return@withContext 0 to false
 
             _pullInFlight.value = _pullInFlight.value + channelKey
             try {
@@ -1382,14 +1414,14 @@ class RfedChannelClient(
         RfedLink.holding(channels.map { it.rfedNodeIdentityHashHex }) { pullPages(channels, "with push on") }
     }
 
-    /** One run of pulls, up to [ACTIVE_EDGE_PULL_PAGES] pages each; a channel already pulling is left to that pull. */
-    private suspend fun pullPages(channels: List<ChannelEntity>, what: String) {
+    /** One run of pulls, up to [ACTIVE_EDGE_PULL_PAGES] pages each, at [atNode] when given; a channel already pulling is left to that pull. */
+    private suspend fun pullPages(channels: List<ChannelEntity>, what: String, atNode: String? = null) {
         for (channel in channels) {
             if (pullStateKey(channel) in _pullInFlight.value) continue
             try {
                 var pages = 0
                 do {
-                    val (n, more) = pullDeferred(channel)
+                    val (n, more) = pullDeferred(channel, atNode)
                     pages++
                 } while (more && n > 0 && pages < ACTIVE_EDGE_PULL_PAGES)
             } catch (e: CancellationException) {

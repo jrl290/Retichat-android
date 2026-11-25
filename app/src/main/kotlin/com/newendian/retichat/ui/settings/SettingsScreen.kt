@@ -50,6 +50,7 @@ import com.newendian.retichat.service.DisplayNameSettings
 import com.newendian.retichat.service.LocalNetwork
 import com.newendian.retichat.service.RTNodeBluetooth
 import com.newendian.retichat.service.RTNodeBluetoothStatus
+import com.newendian.retichat.service.RfedBackup
 import com.newendian.retichat.service.UserPreferences
 import org.json.JSONObject
 
@@ -142,8 +143,13 @@ fun SettingsScreen(
                 RfedConfigCard(
                     nodeHash = values.rfedNodeHash,
                     lxmfPropOverride = values.lxmfPropOverride,
+                    backupOn = values.backupOn,
+                    backupNodeHash = values.backupNodeHash,
+                    backupProblem = values.backupNodeProblem,
                     onNodeHashChange = { hash -> viewModel.edit { it.copy(rfedNodeHash = hash) } },
                     onLxmfPropOverrideChange = { hash -> viewModel.edit { it.copy(lxmfPropOverride = hash) } },
+                    onBackupOnChange = { on -> viewModel.edit { it.copy(backupOn = on) } },
+                    onBackupNodeHashChange = { hash -> viewModel.edit { it.copy(backupNodeHash = hash) } },
                 )
             }
 
@@ -1216,15 +1222,30 @@ private fun ServiceStatusCard(state: ServiceState) {
 
 // ---- RFed config card ----
 
-/** [nodeHash] and [lxmfPropOverride] are the page's values; Apply saves them and restarts the stack. */
+/**
+ * [nodeHash] and [lxmfPropOverride] are the page's values; Apply saves them
+ * and restarts the stack. Under the node, its backup (RFed-spec-next RFed.md
+ * §7; the plan's §7, "Settings"): the switch, the backup node field (empty
+ * for the automatic one, shown with the node chosen), and a line saying which
+ * node is in use while the backup is activated. Apply saves them, with no
+ * restart.
+ */
 @Composable
 private fun RfedConfigCard(
     nodeHash: String,
     lxmfPropOverride: String,
+    backupOn: Boolean,
+    backupNodeHash: String,
+    backupProblem: String?,
     onNodeHashChange: (String) -> Unit,
     onLxmfPropOverrideChange: (String) -> Unit,
+    onBackupOnChange: (Boolean) -> Unit,
+    onBackupNodeHashChange: (String) -> Unit,
 ) {
     val isDefaultNode = rfedNodeOrDefault(nodeHash) == UserPreferences.DEFAULT_RFED_NODE_IDENTITY_HASH
+    val backupState = RfedBackup.state.collectAsState().value
+    val context = LocalContext.current
+    LaunchedEffect(Unit) { RfedBackup.showState(context) }
 
     DisposableEffect(Unit) {
         ConnectionStateManager.retainRfedNodeStatusMonitor()
@@ -1285,6 +1306,66 @@ private fun RfedConfigCard(
                 ),
                 modifier = Modifier.fillMaxWidth(),
             )
+
+            backupState.inUse?.let { backup ->
+                Text(
+                    "Your RFed node can't be reached: Retichat is using your backup node $backup until it can",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.tertiary,
+                )
+            }
+
+            Spacer(Modifier.height(12.dp))
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "Backup node",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        "A second RFed node keeps your channels and messages, and takes over while yours can't be reached",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = backupOn,
+                    onCheckedChange = onBackupOnChange,
+                )
+            }
+
+            if (backupOn) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "Backup RFed Node",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedTextField(
+                    value = backupNodeHash,
+                    onValueChange = { onBackupNodeHashChange(it.trim().lowercase()) },
+                    placeholder = { Text("Automatic") },
+                    supportingText = {
+                        Text(
+                            backupProblem ?: when {
+                                backupNodeHash.isNotEmpty() -> "Your choice of backup node"
+                                backupState.automatic != null -> "Automatic: ${backupState.automatic}"
+                                else -> "Automatic: the nearest node that offers backup, once one is heard"
+                            },
+                        )
+                    },
+                    singleLine = true,
+                    isError = backupProblem != null,
+                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    keyboardOptions = KeyboardOptions(
+                        capitalization = KeyboardCapitalization.None,
+                        keyboardType = KeyboardType.Ascii,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
 
             Spacer(Modifier.height(12.dp))
 

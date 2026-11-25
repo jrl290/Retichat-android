@@ -255,8 +255,8 @@ class DistroAttachmentsTest {
         assertTrue(src("service/PropagationStream.kt").contains("RfedDistroClient.handleBlob(app, blob)"))
         assertTrue(src("service/RfedChannelClient.kt").contains("RfedDistroClient.handleBlob(appContext, inner)"))
         assertTrue(body(client, "suspend fun pullOutcome(").contains("handleBlob(context, blob)"))
-        assertTrue(src("service/RfedHello.kt").contains("val pulled = RfedDistroClient.pull(app)"))
-        assertTrue(src("service/WakeWorker.kt").contains("RfedHello.collect(app, home)"))
+        assertTrue(src("service/RfedHello.kt").contains("val pulled = RfedDistroClient.pull(app, node)"))
+        assertTrue(src("service/WakeWorker.kt").contains("RfedBackup.collect(app, named, \"wake \$id\")"))
         // And handleBlob is the one caller of onDistroMessageReceived.
         val callers = File("src/main/kotlin").walk().filter { it.extension == "kt" }
             .sumOf { Regex("\\.onDistroMessageReceived\\(").findAll(it.readText()).count() }

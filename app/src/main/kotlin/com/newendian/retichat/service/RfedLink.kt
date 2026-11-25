@@ -7,6 +7,7 @@ import android.widget.Toast
 import com.newendian.retichat.RetichatApp
 import com.newendian.retichat.bridge.AppLinkInboundRequestCallback
 import com.newendian.retichat.bridge.RetichatBridge
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -29,7 +30,9 @@ import org.json.JSONObject
  * so this device holds no second link to the node's `lxmf.propagation` (§8).
  *
  * The hello's answer lists what the node holds for the device (§3.2); what
- * follows it is [RfedHello]'s.
+ * follows it is [RfedHello]'s. The hello a node's links say is
+ * [RfedBackup.helloAt]'s: active where this device is served, silent at its
+ * backup node until the backup is activated (§7.1).
  *
  * This app uses only nodes that announce version 3 (§11.1). A node chosen in
  * Settings that announces an old version gives way to the default node, and
@@ -69,6 +72,25 @@ object RfedLink {
 
     /** The nodes found in this process to announce an old version (§11.1). */
     private val oldNodes = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /** The hello each node's next link says, as set at app-links ([applyHello]). */
+    private val helloSet = java.util.concurrent.ConcurrentHashMap<String, BackupRules.Hello>()
+
+    /**
+     * What waits on the outcome of a hello on a node's link (RfedHello.say):
+     * the node's answer, read ([answer]; null when the link could not be made
+     * or ended before the answer), the end of the run an accepted answer
+     * starts ([ran]), and the link's end ([ended]). [endsBefore] is the
+     * link's count of ends when it was registered, so an end told before it
+     * decides nothing for it.
+     */
+    class HelloWait internal constructor(internal val endsBefore: Long) {
+        val answer = CompletableDeferred<JSONObject?>()
+        val ran = CompletableDeferred<Unit>()
+        val ended = CompletableDeferred<Unit>()
+    }
+
+    private val helloWaits = mutableMapOf<String, MutableList<HelloWait>>()
 
     /**
      * Follow [nodeHex]'s rfed.link status as [owner] (one handler per owner,
@@ -122,15 +144,9 @@ object RfedLink {
                 dest,
                 listOf(PUSH_CHANNEL_DELIVERY, PUSH_LXMF),
                 object : AppLinkInboundRequestCallback {
-                    override fun onRequest(path: String, data: ByteArray): Boolean = onPush(app, path, data)
+                    override fun onRequest(path: String, data: ByteArray): Boolean = onPush(app, node, path, data)
                 },
-            ) &&
-                // §3.1: the hello on each new link, after its identify. The
-                // node serves this device here (`active`); a backup's silent
-                // registration comes with stage 7 of the move.
-                RfedProtocol.setHello(dest, active = true, since = null) { json ->
-                    scope.launch { helloAnswered(app, node, json) }
-                }
+            )
         }
         if (setup is Setup.Failed) {
             // Opened without its setup, the link would not identify and would
@@ -140,9 +156,21 @@ object RfedLink {
             Log.e(TAG, "rfed.link setup failed for ${node.take(8)}, link not opened: $why", setup.error)
             return null
         }
+        // §3.1: the hello on each new link, after its identify: active where
+        // this device is served, silent at its backup until the backup is
+        // activated (§7.1, RfedBackup.helloAt). Not opened without it: the
+        // node would refuse every request.
+        if (!applyHello(app, node, dest)) {
+            Log.e(TAG, "rfed.link hello not set for ${node.take(8)}, link not opened: ${RetichatBridge.lastError()}")
+            return null
+        }
         if (setup == Setup.Fresh) {
             RfedPropagationCarrier.sync(app, node)
             ConnectionStateManager.setAppLinkStatusHandler(dest) { status ->
+                // The link's end decides the hellos that wait on it (RfedHello.say).
+                if (status == RetichatBridge.AppLinkStatus.DISCONNECTED || status == RetichatBridge.AppLinkStatus.NONE) {
+                    linkEnded(node, dest)
+                }
                 val listeners = synchronized(statusListeners) { statusListeners[node]?.values?.toList().orEmpty() }
                 listeners.forEach { runCatching { it(status) } }
                 if (status != RetichatBridge.AppLinkStatus.ACTIVE) return@setAppLinkStatusHandler
@@ -153,6 +181,88 @@ object RfedLink {
             ConnectionStateManager.primeAppLink(dest, "rfed", "link")
         }
         return dest
+    }
+
+    /**
+     * Set the hello the next link to [node] says after its identify (§3.1,
+     * §3.2), as [RfedBackup.helloAt] gives it: `active` or silent, `since`
+     * only with the hello that activates the backup, or none on a link that
+     * says `/forget` in its place (§3.1 rule 5). Set again only when it
+     * changes; a link already up keeps the hello it said ([sayAgain]).
+     */
+    private fun applyHello(app: RetichatApp, node: String, dest: ByteArray): Boolean {
+        val wanted = RfedBackup.helloAt(app, node)
+        if (helloSet[node] == wanted) return true
+        val set = if (wanted.none) {
+            RfedProtocol.clearHello(dest)
+        } else {
+            RfedProtocol.setHello(dest, active = wanted.active, since = wanted.since) { json -> heardHello(app, node, json) }
+        }
+        if (set) helloSet[node] = wanted
+        return set
+    }
+
+    /**
+     * The hello said again on the link held to [nodeHex], as [RfedBackup.helloAt]
+     * gives it now: a silent hello on an up link, or the active one that
+     * activates the backup (§3.2, §10). False when it did not go (no active
+     * link held).
+     */
+    fun sayAgain(app: RetichatApp, nodeHex: String): Boolean {
+        val node = normal(nodeHex)
+        val dest = destHash(node) ?: return false
+        if (!applyHello(app, node, dest)) return false
+        return RfedProtocol.helloAgain(dest)
+    }
+
+    /** Wait on the outcome of the next hello on [nodeHex]'s link (RfedHello.say); null for a bad node hash. */
+    fun expectHello(nodeHex: String): HelloWait? {
+        val node = normal(nodeHex)
+        val dest = destHash(node) ?: return null
+        val wait = HelloWait(ConnectionStateManager.appLinkEndCount(dest))
+        synchronized(helloWaits) { helloWaits.getOrPut(node) { mutableListOf() }.add(wait) }
+        return wait
+    }
+
+    /** [wait] is done with. */
+    fun stopExpecting(nodeHex: String, wait: HelloWait) {
+        val node = normal(nodeHex)
+        synchronized(helloWaits) {
+            val list = helloWaits[node] ?: return
+            list.remove(wait)
+            if (list.isEmpty()) helloWaits.remove(node)
+        }
+    }
+
+    /** [node]'s link ended (DISCONNECTED or NONE): what waited on it from before decides now; a hello not answered was not. */
+    private fun linkEnded(node: String, dest: ByteArray) {
+        val ends = ConnectionStateManager.appLinkEndCount(dest)
+        val over = synchronized(helloWaits) {
+            val list = helloWaits[node] ?: return
+            val gone = list.filter { it.endsBefore < ends }
+            list.removeAll(gone)
+            if (list.isEmpty()) helloWaits.remove(node)
+            gone
+        }
+        for (wait in over) {
+            wait.answer.complete(null)
+            wait.ran.complete(Unit)
+            wait.ended.complete(Unit)
+        }
+    }
+
+    /** Close the link to [nodeHex] (§7.3: the in-step run, the way back): nothing re-opens it until a request or a hello is asked of it. */
+    fun close(nodeHex: String) {
+        destHash(normal(nodeHex))?.let { ConnectionStateManager.closeAppLink(it) }
+    }
+
+    /** A node given up (RfedBackup.giveUp): its link closed and its hello cleared, so that nothing of this device's is said there again. */
+    fun drop(nodeHex: String) {
+        val node = normal(nodeHex)
+        val dest = destHash(node) ?: return
+        ConnectionStateManager.closeAppLink(dest)
+        if (RfedProtocol.clearHello(dest)) helloSet[node] = BackupRules.Hello.NONE
+        hellos.remove(node)
     }
 
     /** What [setUpOnce] did. */
@@ -196,6 +306,8 @@ object RfedLink {
     suspend fun request(app: RetichatApp, nodeHex: String, path: String, payload: ByteArray): ByteArray? {
         val dest = ensure(app, nodeHex) ?: return null
         val answer = ConnectionStateManager.appLinkSend(dest, "rfed", "link", path, payload)
+        // An answer is hearing from the node: for home, the `since` of a switch over (§7.3).
+        if (answer != null) RfedBackup.heard(app, nodeHex)
         closeIfIdle(nodeHex, dest)
         return answer
     }
@@ -263,11 +375,18 @@ object RfedLink {
         ConnectionStateManager.closeAppLink(dest)
     }
 
-    /** The stack stopped: the next stack sets every link up again with its own identity. */
+    /** The stack stopped: the next stack sets every link up again with its own identity, and no hello waited on is answered. */
     fun reset() {
         synchronized(setUp) { setUp.clear() }
         synchronized(statusListeners) { statusListeners.clear() }
         hellos.clear()
+        helloSet.clear()
+        val waits = synchronized(helloWaits) { helloWaits.values.flatten().also { helloWaits.clear() } }
+        for (wait in waits) {
+            wait.answer.complete(null)
+            wait.ran.complete(Unit)
+            wait.ended.complete(Unit)
+        }
         connectionJudged.set(false)
     }
 
@@ -287,7 +406,7 @@ object RfedLink {
      * iOS app has the same (RfedLink.swift).
      */
     private fun judgeConnection(app: RetichatApp, node: String) {
-        if (node != normal(UserPreferences.getEffectiveRfedNodeIdentityHash(app))) return
+        if (node != RfedBackup.nodeInUse(app)) return
         val dest = destHash(node) ?: return
         if (!connectionJudged.compareAndSet(false, true)) return
         val slow = RetichatBridge.appLinkRouteSpeed(dest) == RetichatBridge.RouteSpeed.SLOW
@@ -296,17 +415,32 @@ object RfedLink {
         if (slow) StackRuntime.hostWake(app)
     }
 
-    /** The node's answer to the hello on a new link (§3.2). One not accepted closed the link (app-links). */
-    private suspend fun helloAnswered(app: RetichatApp, node: String, json: String) {
-        val answer = runCatching { JSONObject(json) }.getOrNull() ?: JSONObject()
+    /**
+     * The node's answer to a hello on its link (§3.2), on a thread of the
+     * stack's. What it means for the backup is decided first
+     * ([RfedBackup.onHello]), then what waits on it is told, then the run
+     * ([helloAnswered]).
+     */
+    private fun heardHello(app: RetichatApp, node: String, json: String) {
+        val answer = runCatching { JSONObject(json) }.getOrNull()
+            ?: JSONObject().put("ok", false).put("reason", "unreadable")
+        RfedBackup.onHello(app, node, answer)
+        val waits = synchronized(helloWaits) { helloWaits[node].orEmpty().filter { !it.answer.isCompleted } }
+        waits.forEach { it.answer.complete(answer) }
+        scope.launch { helloAnswered(app, node, answer, waits) }
+    }
+
+    /** The node's answer to the hello (§3.2). One not accepted closed the link (app-links). */
+    private suspend fun helloAnswered(app: RetichatApp, node: String, answer: JSONObject, waits: List<HelloWait>) {
         if (!answer.optBoolean("ok")) {
             hellos.remove(node)
+            waits.forEach { it.ran.complete(Unit) }
             Log.i(TAG, "${node.take(8)}: hello not accepted (${answer.optString("reason", "an unreadable answer")})")
             if (announcesOldVersion(node)) oldVersion(app, node)
             return
         }
         hellos[node] = answer
-        RfedHello.take(app, node, answer)
+        RfedHello.take(app, node, answer, waits.map { it.ran })
     }
 
     /**
@@ -338,11 +472,13 @@ object RfedLink {
     }
 
     /**
-     * A push from the node. True only when this device now holds the item;
+     * A push from [node]. True only when this device now holds the item;
      * false is a refusal, `[false, "failed"]` on the link (§3.4). Runs on a
-     * link worker thread, which waits for the answer.
+     * link worker thread, which waits for the answer. A push is hearing from
+     * the node (§7.3).
      */
-    private fun onPush(app: RetichatApp, path: String, data: ByteArray): Boolean = try {
+    private fun onPush(app: RetichatApp, node: String, path: String, data: ByteArray): Boolean = try {
+        RfedBackup.heard(app, node)
         when (path) {
             PUSH_CHANNEL_DELIVERY -> {
                 // [channel, post]: handed on as today's blob, channel then post.

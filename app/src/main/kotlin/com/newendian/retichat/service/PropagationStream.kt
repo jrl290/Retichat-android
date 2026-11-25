@@ -7,8 +7,9 @@ import com.newendian.retichat.bridge.RetichatBridge
 /**
  * The live route RFed pushes LXMF messages on, for this device's own address
  * and for its Distro (RFed-spec-next `RFed.md` §3.4): `/lxmf/delivery`
- * requests on the home node's held rfed.link, which its hello made this
- * device's link at the node, and this device's answer is its proof. Nothing
+ * requests on the held rfed.link of the node in use (home, or the backup
+ * while it is activated, §7.3), which its hello made this device's link at
+ * the node, and this device's answer is its proof. Nothing
  * is opened per stream any more: the hello does it ([RfedLink]). Until
  * 2026-11-24 it was the `/propagation/stream/open` binding on each fresh link.
  */
@@ -27,9 +28,11 @@ object PropagationStream {
     private var session: Session? = null
 
     /**
-     * Bind the configured RFed node's rfed.link for LXMF pushes, now and on
-     * every fresh link ([RfedLink] calls [onLinkActive]). Call after
-     * [ConnectionStateManager.register]: it needs the router and APP_LINKs.
+     * Take the LXMF pushes of this stack's run, on the link of whichever
+     * node pushes them: home, or the backup while it is activated (§7.3).
+     * The start's link to home is RfedBackup.atStart's, right after this.
+     * Call after [ConnectionStateManager.register]: it needs the router and
+     * APP_LINKs.
      */
     suspend fun start(app: RetichatApp, routerHandle: Long, identityHandle: Long, selfDestHash: ByteArray) {
         val nodeHex = UserPreferences.getEffectiveRfedNodeIdentityHash(app).lowercase()
@@ -37,11 +40,7 @@ object PropagationStream {
             session = null
             return
         }
-        val current = Session(nodeHex, routerHandle, identityHandle, selfDestHash)
-        session = current
-        // Not opened just to be pushed to over a slow route (RfedLink.holdsNoLink).
-        if (RfedLink.holdsNoLink(nodeHex)) return
-        RfedLink.ensure(app, nodeHex)
+        session = Session(nodeHex, routerHandle, identityHandle, selfDestHash)
     }
 
     /** A `/lxmf/delivery` push on rfed.link. True when this device now holds it. */

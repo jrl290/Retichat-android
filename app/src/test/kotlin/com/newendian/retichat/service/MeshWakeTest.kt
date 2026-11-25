@@ -222,9 +222,9 @@ class MeshWakeTest {
         // a low data rate connection (the round trip Reticulum measured, over 1 s).
         val link = source("src/main/kotlin/com/newendian/retichat/service/RfedLink.kt")
         assertTrue(
-            "judged once a start, at the home node's first ACTIVE link",
+            "judged once a start, at the first ACTIVE link of the node in use (home, or the backup while it is activated, §7.3)",
             ordered(member(link, "private fun judgeConnection("), listOf(
-                "if (node != normal(UserPreferences.getEffectiveRfedNodeIdentityHash(app))) return",
+                "if (node != RfedBackup.nodeInUse(app)) return",
                 "if (!connectionJudged.compareAndSet(false, true)) return",
                 "val slow = RetichatBridge.appLinkRouteSpeed(dest) == RetichatBridge.RouteSpeed.SLOW",
                 "if (slow) StackRuntime.hostWake(app)",
@@ -257,9 +257,11 @@ class MeshWakeTest {
 
         val wake = member(stack, "private fun onMeshWake(")
         assertTrue(
-            "opened; one the alias did not open or naming another node is ignored (§6.3); any other collects, a channel wake for a joined channel",
-            ordered(wake, listOf("MeshWake.parse(opened)", "wake == null ->", "!wake.namesHome ->", "RfedCollect.request(app, \"a wake for message",
-                "not joined here: ignored", "RfedCollect.request(app, \"a wake for channel")),
+            "opened; one the alias did not open or naming another node than home or the backup is ignored (§6.3, §7.3); " +
+                "any other collects at the node it names, a channel wake for a joined channel",
+            ordered(wake, listOf("MeshWake.parse(opened)", "val named = wake?.let { RfedBackup.nodeNamed(app, it.node) }",
+                "wake == null ->", "named == null ->", "RfedCollect.request(app, \"a wake for message", "node = named",
+                "not joined here: ignored", "RfedCollect.request(app, \"a wake for channel", "node = named")),
         )
         // Staging, 2026-11-05: over LoRa WakeWorker's 25 s budget ran out on
         // its pull of every channel, and the propagation sync never ran.

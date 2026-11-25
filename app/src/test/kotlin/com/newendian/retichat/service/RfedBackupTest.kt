@@ -1,0 +1,445 @@
+package com.newendian.retichat.service
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+
+/**
+ * Backup (RFed-spec-next RFed.md §7; app-links APPS-NEW-PROTOCOL-PLAN.md §7,
+ * "How each client does it"): the choice of the backup node, the in-step run
+ * at a silent hello, the switch over when home cannot be linked, the way back,
+ * the wakes that name the backup, a node given up, and what is kept. The rules
+ * are checked as they are ([BackupRules], [BackupChoice]); what needs the
+ * stack and the JNI is checked in the source, as the other RFed tests do.
+ */
+class RfedBackupTest {
+
+    private fun src(path: String) = File("src/main/kotlin/com/newendian/retichat/$path").readText()
+
+    private fun ordered(text: String, vararg needles: String): Boolean {
+        var from = 0
+        for (needle in needles) {
+            val at = text.indexOf(needle, from)
+            if (at < 0) return false
+            from = at + needle.length
+        }
+        return true
+    }
+
+    /** From [marker] up to the next member at the same depth (or the end). */
+    private fun member(text: String, marker: String): String {
+        val start = text.indexOf(marker)
+        if (start < 0) return ""
+        val rest = text.substring(start + marker.length)
+        val ends = listOf("\n    fun ", "\n    private fun ", "\n    private suspend fun ", "\n    suspend fun ",
+            "\n    internal fun ", "\n    internal suspend fun ", "\n    /**", "\n    // ──", "\n}\n")
+            .map { rest.indexOf(it) }.filter { it >= 0 }
+        return rest.substring(0, ends.minOrNull() ?: rest.length)
+    }
+
+    private val home = "11".repeat(16)
+    private val a = "aa".repeat(16)
+    private val b = "bb".repeat(16)
+    private val c = "cc".repeat(16)
+    private val d = "dd".repeat(16)
+
+    private val backup = src("service/RfedBackup.kt")
+    private val hello = src("service/RfedHello.kt")
+    private val link = src("service/RfedLink.kt")
+
+    // ── The choice of the backup ──
+
+    @Test
+    fun theBackupIsTheUsersChoiceElseTheAutomaticOneNeverHomeAndNoneWhileOff() {
+        assertEquals(a, BackupRules.backupOf(on = true, chosen = a, automatic = b, home = home))
+        assertEquals("the automatic one when none is chosen", b, BackupRules.backupOf(on = true, chosen = "", automatic = b, home = home))
+        assertEquals("written in capitals, the same node", a, BackupRules.backupOf(on = true, chosen = a.uppercase(), automatic = "", home = home))
+        assertNull("none while backup is off", BackupRules.backupOf(on = false, chosen = a, automatic = b, home = home))
+        assertNull("none known yet", BackupRules.backupOf(on = true, chosen = "", automatic = "", home = home))
+        // Never home: a choice that is home gives way to the automatic one, and that one is never home either.
+        assertEquals(b, BackupRules.backupOf(on = true, chosen = home, automatic = b, home = home))
+        assertNull(BackupRules.backupOf(on = true, chosen = "", automatic = home, home = home))
+        assertNull("not 32 hex", BackupRules.backupOf(on = true, chosen = "abc", automatic = "zz".repeat(16), home = home))
+        // UserPreferences takes it from these rules and nothing else.
+        assertTrue(src("service/UserPreferences.kt").contains("fun getRfedBackupNode(context: Context): String? = BackupRules.backupOf("))
+    }
+
+    @Test
+    fun theAutomaticChoiceIsTheNearestVersion3NodeThatSaysBackupOtherThanHome() {
+        val choice = BackupChoice()
+        assertNull("none heard yet", choice.choose(home))
+        choice.heard(a, hops = 3, backup = true, usable = true)
+        choice.heard(home, hops = 0, backup = true, usable = true)
+        choice.heard(b, hops = 1, backup = true, usable = true)
+        choice.heard(c, hops = 1, backup = true, usable = true)
+        choice.heard(d, hops = 0, backup = false, usable = true)
+        choice.heard("ee".repeat(16), hops = 0, backup = true, usable = false)
+        // Fewest hops, then the first heard; never home, never a node that
+        // says no backup, never one of another version (§2).
+        assertEquals(b, choice.choose(home))
+        assertFalse(choice.qualifies(home, home))
+        assertFalse(choice.qualifies(d, home))
+        assertFalse(choice.qualifies("ee".repeat(16), home))
+        // A node heard again keeps its place in the order, with its new hops.
+        choice.heard(c, hops = 1, backup = true, usable = true)
+        assertEquals(b, choice.choose(home))
+        choice.heard(c, hops = 0, backup = true, usable = true)
+        assertEquals(c, choice.choose(home))
+        // A node with no path held comes after every node with one.
+        val far = BackupChoice()
+        far.heard(a, hops = null, backup = true, usable = true)
+        far.heard(b, hops = 9, backup = true, usable = true)
+        assertEquals(b, far.choose(home))
+        assertEquals(a, far.choose(b))
+    }
+
+    @Test
+    fun aNodeThatAnswersNoBackupIsNotChosenAgainAndTheChoiceIsCleared() {
+        val choice = BackupChoice()
+        choice.heard(a, hops = 1, backup = true, usable = true)
+        choice.heard(b, hops = 2, backup = true, usable = true)
+        assertEquals(a, choice.choose(home))
+        choice.refused(a)
+        assertEquals(b, choice.choose(home))
+        // Its announce heard again in this run changes nothing.
+        choice.heard(a, hops = 0, backup = true, usable = true)
+        assertEquals(b, choice.choose(home))
+
+        // §7.3: "kept until the user changes it, or it answers no_backup": the
+        // user's choice and the automatic one are both cleared, the user told,
+        // and the node given up.
+        val refused = member(backup, "private suspend fun refusedBackup(")
+        assertTrue(ordered(
+            refused,
+            "choice.refused(node)",
+            "if (UserPreferences.getRfedBackupNodeIdentityHash(app) == node) {",
+            "UserPreferences.setRfedBackupNodeIdentityHash(app, \"\")",
+            "Toast.makeText(",
+            "if (UserPreferences.getRfedBackupAuto(app) == node) UserPreferences.setRfedBackupAuto(app, \"\")",
+            "giveUp(app, node, BackupRules.Hello(active = wasActive), refused = !wasActive, why = \"no_backup\")",
+            "inStep(app, \"the backup node was given up\")",
+        ))
+        // It answers no_backup to a silent hello: in step, and on the way back.
+        assertTrue(member(backup, "private suspend fun inStepOnce(").contains("if (said.reason == \"no_backup\") refusedBackup(app, backup)"))
+        assertTrue(member(backup, "private suspend fun back(").contains("if (said.reason == \"no_backup\") refusedBackup(app, backup)"))
+    }
+
+    @Test
+    fun theAutomaticChoiceIsMadeWhenABackupIsFirstWantedAndKept() {
+        val want = member(backup, "private fun wantBackup(")
+        assertTrue(
+            "a kept choice, the user's or the automatic one, is used as it is; only with none is one made",
+            ordered(want, "backup(app)?.let { return it }", "val pick = choice.choose(home(app)) ?: run {", "waitingForAnnounce = true",
+                "UserPreferences.setRfedBackupAuto(app, pick)"),
+        )
+        // With none heard yet, the first announce of a node that may be one makes it.
+        val heard = member(backup, "private fun onNodeHeard(")
+        assertTrue(ordered(heard, "choice.heard(node, hops, backup = o.optBoolean(\"backup\"), usable = o.optBoolean(\"usable\"))",
+            "if (waitingForAnnounce && choice.qualifies(node, home)) inStep("))
+        // The nodes heard come from app-links' on_node_heard, bound like on_propagation_heard.
+        assertTrue(member(backup, "private fun listen(").contains("RfedProtocol.onNodeHeard { json -> onNodeHeard(app, json) }"))
+        assertTrue(src("service/RfedProtocol.kt").contains("RetichatBridge.nativeRfedOnNodeHeard(RfedJsonCallback { heard(it) }) == 0"))
+        assertTrue(src("bridge/RetichatBridge.kt").contains("external fun nativeRfedOnNodeHeard(callback: RfedJsonCallback): Int"))
+        val jni = File("../rust/retichat-jni/src/rfed.rs").readText()
+        assertTrue(ordered(jni, "fn Java_com_newendian_retichat_bridge_RetichatBridge_nativeRfedOnNodeHeard(",
+            "json_callback(&env, &callback)", "rfed_app::on_node_heard(heard);"))
+        // The user's choice in Settings replaces the automatic one, and emptied again a new one is made.
+        val store = File("src/main/kotlin/com/newendian/retichat/ui/settings/SettingsStore.kt").readText()
+        assertTrue(ordered(store, "UserPreferences.setRfedBackupNodeIdentityHash(app, draft.backupNodeHash)", "UserPreferences.setRfedBackupAuto(app, \"\")"))
+    }
+
+    // ── In step ──
+
+    @Test
+    fun theBackupIsBroughtInStepWhenItsListsDifferOrThatHelloIsADayOld() {
+        val lists = BackupRules.lists(listOf(a to true, b to false), listOf(c), listOf(d to null, d to a))
+        assertEquals("the order of the lists does not matter",
+            lists, BackupRules.lists(listOf(b to false, a to true), listOf(c), listOf(d to a, d to null)))
+        val now = 10 * BackupRules.DAY_MS
+        val brought = BackupRules.Brought(b, now - 1000, lists)
+        assertTrue("nothing brought yet", BackupRules.inStepDue(b, lists, null, now))
+        assertFalse("the same lists, brought less than a day ago", BackupRules.inStepDue(b, lists, brought, now))
+        assertTrue("a wake flag changed", BackupRules.inStepDue(b, BackupRules.lists(listOf(a to false, b to false), listOf(c), listOf(d to null, d to a)), brought, now))
+        assertTrue("a channel left", BackupRules.inStepDue(b, BackupRules.lists(listOf(a to true), listOf(c), listOf(d to null, d to a)), brought, now))
+        assertTrue("the Distro removed", BackupRules.inStepDue(b, BackupRules.lists(listOf(a to true, b to false), emptyList(), listOf(d to null, d to a)), brought, now))
+        assertTrue("a relay taken off", BackupRules.inStepDue(b, BackupRules.lists(listOf(a to true, b to false), listOf(c), listOf(d to null)), brought, now))
+        assertTrue("another backup node", BackupRules.inStepDue(c, lists, brought, now))
+        assertTrue("that hello a day old", BackupRules.inStepDue(b, lists, brought.copy(atMs = now - BackupRules.DAY_MS), now))
+        // Kept across restarts, read back as written.
+        assertEquals(brought, BackupRules.Brought.read(brought.written()))
+        assertNull(BackupRules.Brought.read("garbled"))
+        assertNull(BackupRules.Brought.read(null))
+    }
+
+    @Test
+    fun theInStepRunSaysASilentHelloSendsTheDifferencesPullsNothingAndClosesTheLink() {
+        // A silent hello at the backup until it is activated (§7.1).
+        assertEquals(BackupRules.Hello.SILENT, BackupRules.helloOf(b, b, activated = false, homeBack = false, givingUp = null, over = false, overSince = null, woken = false))
+        assertEquals(BackupRules.Role.IN_STEP, BackupRules.roleOf(b, home, b, activated = false, homeBack = false, givingUp = false))
+        // Home and every other node are served: an active hello.
+        assertEquals(BackupRules.Hello.ACTIVE, BackupRules.helloOf(home, b, activated = false, homeBack = false, givingUp = null, over = false, overSince = null, woken = false))
+        assertEquals(BackupRules.Hello.ACTIVE, BackupRules.helloOf(c, b, activated = false, homeBack = false, givingUp = null, over = false, overSince = null, woken = false))
+        // Every link the app opens says the hello the backup's state calls for.
+        assertTrue(member(link, "private fun applyHello(").contains("val wanted = RfedBackup.helloAt(app, node)"))
+
+        val once = member(backup, "private suspend fun inStepOnce(")
+        assertTrue(
+            "not while activated (the backup is the node in use then); only when due; the hello, then the link closed",
+            ordered(once, "activated(app)) return", "val backup = wantBackup(app) ?: return", "val lists = listsOf(ownLists(app))",
+                "if (!BackupRules.inStepDue(backup, lists, UserPreferences.getRfedBackupBrought(app), System.currentTimeMillis())) return",
+                "RfedHello.say(app, backup)", "RfedLink.close(backup)"),
+        )
+        // The run at the backup in step: the same differences as at home, with
+        // this device's own lists (home and backup hold the same), and nothing pulled.
+        val run = member(hello, "private suspend fun run(")
+        assertTrue(run.contains("val pulls = role != BackupRules.Role.IN_STEP"))
+        assertTrue(ordered(run,
+            "RfedDistroClient.atHello(app, node, listedDistros(hello), first.unregisterDistros)",
+            "if (pulls && first.pullDistros) {",
+            "RfedNotifyRegistrar.atHello(app, node, first.registerRelays, first.unregisterRelays)",
+            "if (pulls && first.fetchLxmf && node == RfedBackup.nodeInUse(app)) PropagationSync.runOnce(app)",
+            "app.rfedChannelClient.unsubscribeListed(channel, node)",
+            "app.rfedChannelClient.subscribeListed(channel, node)",
+            "if (pulls) {",
+            "app.rfedChannelClient.pullListed(channel, node)",
+            "BackupRules.Role.IN_STEP -> RfedBackup.inStepRan(app, node, now.lists, ok)",
+            "BackupRules.Role.IN_USE -> RfedBackup.brought(app, node, now.lists, ok)",
+        ))
+        // Whichever hello started it, the run in step ends with what it
+        // brought written down and the link closed, unless the backup is
+        // being activated meanwhile.
+        assertTrue(ordered(member(backup, "fun inStepRan("), "brought(app, node, lists, ok)",
+            "if (!activated(app) && over?.node != node && wokenBy != node && !givingUp.containsKey(node)) RfedLink.close(node)"))
+        assertTrue(member(hello, "private suspend fun after(").contains("RfedBackup.ownLists(app)"))
+        assertTrue(BackupRules.Role.IN_STEP.holdsLists)
+        // What it brought is written down only when every request was accepted.
+        assertTrue(ordered(member(backup, "fun brought("), "if (!ok) {", "return", "UserPreferences.setRfedBackupBrought(context, BackupRules.Brought(node, System.currentTimeMillis(), lists))"))
+        // The Distro and the relays go to the backup as to home (§7.1).
+        assertTrue(src("service/RfedDistroClient.kt").contains("if (!RfedBackup.holdsLists(context, at)) return true"))
+    }
+
+    @Test
+    fun oneInStepRunAtATimeAndAChangeDuringOneAsksForOneMore() {
+        // The in-step run takes its turns as a collection does (RfedCollect.Turns).
+        val turns = RfedCollect.Turns()
+        assertTrue("the first change runs", turns.ask(linkOpened = false))
+        assertFalse("changes during it are covered by one more run", turns.ask(linkOpened = false))
+        assertFalse(turns.ask(linkOpened = false))
+        assertTrue("one more", turns.next())
+        assertFalse("and then it ends", turns.next())
+        assertTrue(turns.ask(linkOpened = false))
+        val inStep = member(backup, "fun inStep(app: RetichatApp, why: String) {")
+        assertTrue(ordered(inStep, "if (!inStepTurns.ask(linkOpened = false)) return", "inStepOnce(app, why)", "} while (inStepTurns.next())", "inStepTurns.stopped()"))
+        // After the run that follows a hello at home, and after a change to the device's own registrations.
+        assertTrue(member(hello, "private suspend fun run(").contains("BackupRules.Role.HOME -> RfedBackup.inStep(app, \"after the run that follows a hello at home\")"))
+        val channels = src("service/RfedChannelClient.kt")
+        for (why in listOf("a channel joined", "a channel left", "a channel joined on another device", "a channel's wake flag")) {
+            assertTrue(why, channels.contains("RfedBackup.registrationsChanged(app, \"$why\")"))
+        }
+        assertTrue(src("service/RfedDistroClient.kt").contains("RfedBackup.registrationsChanged(it, \"the Distro registered\")"))
+        assertTrue(src("service/DistroManager.kt").contains("RfedBackup.registrationsChanged(it, \"the Distro forgotten\")"))
+        val registrar = src("service/RfedNotifyRegistrar.kt")
+        assertTrue(registrar.contains("RfedBackup.registrationsChanged(app, \"a relay through the bridge\")"))
+        assertTrue(registrar.contains("RfedBackup.registrationsChanged(app, \"a relay with no bridge\")"))
+    }
+
+    // ── Over ──
+
+    @Test
+    fun sinceIsTheSecondsSinceTheDeviceLastHeardFromHome() {
+        assertNull("never heard from home: nil, which queues nothing (§7.2)", BackupRules.since(5_000L, 0L))
+        assertEquals(0L, BackupRules.since(5_000L, 5_000L))
+        assertEquals(90L, BackupRules.since(100_000L, 10_000L))
+        assertEquals("rounded up, so nothing that arrived since is left out", 91L, BackupRules.since(100_001L, 10_000L))
+        // The hello that activates the backup carries it, and no other (§3.2).
+        assertEquals(BackupRules.Hello(true, 90L), BackupRules.helloOf(b, b, activated = false, homeBack = false, givingUp = null, over = true, overSince = 90L, woken = false))
+        assertEquals(BackupRules.Hello(true, null), BackupRules.helloOf(b, b, activated = true, homeBack = false, givingUp = null, over = false, overSince = null, woken = false))
+        val over = member(backup, "private suspend fun over(")
+        assertTrue(ordered(over,
+            "val backup = wantBackup(app) ?: run {",
+            "val since = BackupRules.since(System.currentTimeMillis(), UserPreferences.getRfedHomeHeardAt(app))",
+            "over = Over(backup, since)",
+            "RfedHello.say(app, backup)",
+            "over = null",
+        ))
+        // When the device last heard from home: an answer on its link there, a push, a hello's answer.
+        assertTrue(member(link, "suspend fun request(").contains("if (answer != null) RfedBackup.heard(app, nodeHex)"))
+        assertTrue(member(link, "private fun onPush(").contains("RfedBackup.heard(app, node)"))
+        assertTrue(member(backup, "fun onHello(").contains("if (reason != \"no answer\") heard(app, node)"))
+        assertTrue(member(backup, "fun heard(").contains("UserPreferences.setRfedHomeHeardAt(context, now)"))
+    }
+
+    @Test
+    fun homeIsDownOnlyWhenItsLinkCannotBeMadeARefusedHelloIsAnAnswer() {
+        assertEquals(BackupRules.Outcome.ACCEPTED, BackupRules.outcomeOf(answered = true, ok = true, reason = null))
+        assertEquals(BackupRules.Outcome.REFUSED, BackupRules.outcomeOf(answered = true, ok = false, reason = "is_distro"))
+        assertEquals(BackupRules.Outcome.REFUSED, BackupRules.outcomeOf(answered = true, ok = false, reason = "invalid"))
+        assertEquals("closed before the hello was answered", BackupRules.Outcome.NOT_MADE, BackupRules.outcomeOf(answered = true, ok = false, reason = "no answer"))
+        assertEquals("never came up", BackupRules.Outcome.NOT_MADE, BackupRules.outcomeOf(answered = false, ok = false, reason = null))
+
+        // A refused hello at home is an answer, not a home that is down.
+        for (outcome in listOf(BackupRules.Outcome.ACCEPTED, BackupRules.Outcome.REFUSED)) {
+            assertEquals(BackupRules.AfterHome.NOTHING, BackupRules.afterHome(outcome, activated = false, backupKnown = true))
+            assertEquals(BackupRules.AfterHome.NOTHING, BackupRules.afterHome(outcome, activated = true, backupKnown = true))
+        }
+        assertEquals(BackupRules.AfterHome.OVER, BackupRules.afterHome(BackupRules.Outcome.NOT_MADE, activated = false, backupKnown = true))
+        assertEquals("the switch over makes the automatic choice when none is kept",
+            BackupRules.AfterHome.OVER, BackupRules.afterHome(BackupRules.Outcome.NOT_MADE, activated = false, backupKnown = false))
+        assertEquals("activated: the backup, the node in use, is linked",
+            BackupRules.AfterHome.BACKUP_IN_USE, BackupRules.afterHome(BackupRules.Outcome.NOT_MADE, activated = true, backupKnown = true))
+
+        // say() tells what came of the hello by the link's own events: the
+        // answer, or the link's end before it (DESIGN_PRINCIPLES §1: no clock).
+        val say = member(hello, "suspend fun say(")
+        assertTrue(ordered(say, "BackupRules.outcomeOf(answered = answer != null", "BackupRules.Outcome.NOT_MADE -> Said.NotMade",
+            "wait.ended.await()", "wait.ran.await()"))
+        assertFalse(say.contains("delay(") || say.contains("withTimeout"))
+        assertTrue(ordered(member(link, "private fun linkEnded("), "val ends = ConnectionStateManager.appLinkEndCount(dest)",
+            "it.endsBefore < ends", "wait.answer.complete(null)"))
+        // At a start and at a wake home is linked as before; a stop under it decides nothing.
+        val home = member(backup, "private suspend fun linkHome(")
+        assertTrue(ordered(home, "RfedHello.say(app, home)", "RfedHello.Said.Unusable -> return", "if (StackRuntime.stops != stops) return",
+            "BackupRules.afterHome(outcome, activated(app), backup != null)", "BackupRules.AfterHome.OVER -> over(app, why)"))
+        assertTrue(ordered(member(backup, "fun atStart("), "listen(app)", "if (RfedLink.holdsNoLink(home(app))) return", "linkHome(app, \"at this start\", stops)"))
+        assertTrue(src("service/StackRuntime.kt").contains("RfedBackup.atStart(app)"))
+    }
+
+    @Test
+    fun whileActivatedTheBackupIsTheNodeInUse() {
+        assertEquals(b, BackupRules.inUseOf(home, b, activated = true, homeBack = false))
+        assertEquals(home, BackupRules.inUseOf(home, b, activated = false, homeBack = false))
+        assertEquals("home answered: home again", home, BackupRules.inUseOf(home, b, activated = true, homeBack = true))
+        assertEquals(home, BackupRules.inUseOf(home, null, activated = true, homeBack = false))
+        assertEquals(BackupRules.Role.IN_USE, BackupRules.roleOf(b, home, b, activated = true, homeBack = false, givingUp = false))
+        // Its acceptance of the hello that activates it is what records it.
+        assertTrue(ordered(member(backup, "fun onHello("),
+            "if (ok && !activated(app) && (over?.node == node || wokenBy == node)) {",
+            "UserPreferences.setRfedBackupActivated(app, true)", "over = null"))
+        // Posts, Distro Sync, registrations, LXMF (the carrier and /get) go to the node in use.
+        assertTrue(src("service/RfedChannelClient.kt").contains("RfedBackup.serving(appContext, identityHashHex).takeIf { RfedLink.destHash(it) != null }"))
+        assertTrue(src("service/RfedDistroClient.kt").contains("RfedBackup.nodeInUse(context).takeIf { RfedLink.destHash(it) != null }"))
+        assertTrue(src("service/DistroOutboxRuntime.kt").contains("return RfedBackup.nodeInUse(context).takeIf { it.length == 32 }"))
+        assertTrue(src("service/RfedPropagationCarrier.kt").contains("if (node != RfedBackup.nodeInUse(app)) return null"))
+        assertTrue(src("service/PropagationSync.kt").contains("val rfedNode = RfedBackup.nodeInUse(context)"))
+        assertTrue(src("data/repository/ChatRepository.kt").contains("val rfedId = com.newendian.retichat.service.RfedBackup.nodeInUse(appContext)"))
+        assertTrue(src("service/RfedNotifyRegistrar.kt").substringAfter("fun tokenRegistered(").contains("val node = RfedBackup.nodeInUse(context)"))
+        // Home is linked again at each announce of it.
+        assertTrue(member(backup, "private fun onNodeHeard(").contains("if (node == home && activated(app) && StackRuntime.isReady) scope.launch { RfedLink.ensure(app, home) }"))
+    }
+
+    // ── Back ──
+
+    @Test
+    fun backHomeASilentHelloAtTheBackupThenWhatWaitsPulledThenTheLinkClosed() {
+        assertEquals(BackupRules.Hello.SILENT, BackupRules.helloOf(b, b, activated = true, homeBack = true, givingUp = null, over = false, overSince = null, woken = false))
+        assertEquals(BackupRules.Role.BACK, BackupRules.roleOf(b, home, b, activated = true, homeBack = true, givingUp = false))
+        // The first hello home answers while activated starts it.
+        assertTrue(ordered(member(backup, "fun onHello("), "if (ok && activated(app)) {", "homeBack = true", "scope.launch { back(app) }"))
+        val back = member(backup, "private suspend fun back(")
+        assertTrue(ordered(back, "if (!backRunning.compareAndSet(false, true)) return", "RfedHello.say(app, backup)"))
+        // Whichever hello started the run on the way back, its end closes the
+        // link and records the backup as silent.
+        assertTrue(ordered(member(backup, "fun wentBack("), "RfedLink.close(node)",
+            "UserPreferences.setRfedBackupActivated(app, false)", "homeBack = false"))
+        // At the backup on the way back: only what waits, pulled there; nothing else is said.
+        val run = member(hello, "private suspend fun run(")
+        assertTrue(ordered(run, "if (role == BackupRules.Role.BACK || role == BackupRules.Role.GIVING_UP) {", "pullWhatWaits(app, node, role, hello)", "return"))
+        val waits = member(hello, "private suspend fun pullWhatWaits(")
+        assertTrue(ordered(waits, "RfedProtocol.afterHello(RfedBackup.everything(app), hello)",
+            "if (waits.pullDistros) RfedDistroClient.pull(app, node)",
+            "for (channel in waits.pullChannels) app.rfedChannelClient.pullListed(channel, node)",
+            "BackupRules.Role.BACK -> RfedBackup.wentBack(app, node)",
+            "BackupRules.Role.GIVING_UP -> RfedBackup.forget(app, node)"))
+    }
+
+    // ── Wakes ──
+
+    @Test
+    fun aWakeNamingTheBackupLinksThereWithAnActiveHelloThenHome() {
+        assertEquals(BackupRules.Hello.ACTIVE, BackupRules.helloOf(b, b, activated = false, homeBack = false, givingUp = null, over = false, overSince = null, woken = true))
+        assertEquals("on the way back, the silent hello", BackupRules.Hello.SILENT,
+            BackupRules.helloOf(b, b, activated = true, homeBack = true, givingUp = null, over = false, overSince = null, woken = true))
+        val collect = member(backup, "suspend fun collect(")
+        assertTrue(ordered(collect, "if (named != null && named == backup) {", "if (!activated(app)) synchronized(overLock) { wokenBy = backup }",
+            "RfedHello.say(app, backup)", "wokenBy = null", "RfedHello.say(app, home(app))", "return",
+            "linkHome(app, why, StackRuntime.stops)"))
+        // The wakes acted on are those that name home or the backup (§6.3).
+        assertTrue(member(backup, "fun wakeNodes(").contains("listOfNotNull(home(context), backup(context)).mapNotNull { RfedLink.destHash(it) }"))
+        assertTrue(member(backup, "fun nodeNamed(").contains("listOfNotNull(home(context), backup(context)).firstOrNull { RfedLink.destHash(it)?.contentEquals(link) == true }"))
+        val worker = src("service/WakeWorker.kt")
+        assertTrue(ordered(worker, "val homes = RfedBackup.wakeNodes(applicationContext)", "named = wake?.let { RfedBackup.nodeNamed(applicationContext, it.node) }",
+            "RfedBackup.collect(app, named, \"wake \$id\")"))
+        val stack = src("service/StackRuntime.kt")
+        assertTrue(ordered(member(stack, "private fun onMeshWake("), "val named = wake?.let { RfedBackup.nodeNamed(app, it.node) }",
+            "named == null ->", "RfedCollect.request(app, \"a wake for message \$message\", node = named)"))
+        assertTrue(src("service/RfedCollect.kt").contains("RfedBackup.collect(app, named.getAndSet(null), why)"))
+        assertTrue(src("service/RfedNotifyRegistrar.kt").contains("val home = RfedBackup.wakeNodes(app)"))
+    }
+
+    // ── Giving up a node ──
+
+    @Test
+    fun aNodeGivenUpIsSaidItsHelloAsItWasThenWhatWaitsIsPulledThenForget() {
+        // Being given up comes first, home or backup as it was.
+        assertEquals(BackupRules.Role.GIVING_UP, BackupRules.roleOf(home, home, b, activated = false, homeBack = false, givingUp = true))
+        assertEquals(BackupRules.Role.GIVING_UP, BackupRules.roleOf(b, home, b, activated = true, homeBack = false, givingUp = true))
+        assertFalse(BackupRules.Role.GIVING_UP.holdsLists)
+        assertEquals("the hello as it was there", BackupRules.Hello.SILENT,
+            BackupRules.helloOf(b, b, activated = true, homeBack = false, givingUp = BackupRules.Hello.SILENT, over = false, overSince = null, woken = false))
+        assertTrue("no hello at all on a link that says /forget in its place (§3.1 rule 5)", BackupRules.Hello.NONE.none)
+
+        val giveUp = member(backup, "internal suspend fun giveUp(")
+        assertTrue(ordered(giveUp,
+            "if (node == home(app) || node == backup(app)) return",
+            "if (givingUp.putIfAbsent(node, hello) != null) return",
+            "val said = if (refused) RfedHello.Said.Refused(\"no_backup\") else RfedHello.say(app, node)",
+            // The run pulled what waited and said /forget.
+            "RfedHello.Said.Ran -> Unit",
+            // Also when the hello was refused: /forget in its place.
+            "is RfedHello.Said.Refused -> {", "givingUp[node] = BackupRules.Hello.NONE", "forget(app, node)",
+            "} finally {", "givingUp.remove(node)", "RfedLink.drop(node)",
+        ))
+        assertTrue(ordered(member(backup, "suspend fun forget("), "RfedProtocol.request(mapOf(\"path\" to \"/forget\"))",
+            "RfedLink.request(app, node, \"/forget\", data)", "if (ok) RfedNotifyRegistrar.forgotten(node)"))
+        // A refused hello's link is closed before /forget opens the next (RfedHello.say waits for the close).
+        assertTrue(member(link, "private fun applyHello(").contains("RfedProtocol.clearHello(dest)"))
+        assertTrue(src("service/RfedProtocol.kt").contains("fun clearHello(nodeLink: ByteArray): Boolean = RetichatBridge.nativeRfedClearHello(nodeLink) == 0"))
+
+        // Another home chosen, another backup chosen, backup switched off: given up, after the restart there is one.
+        val applied = member(backup, "suspend fun applied(")
+        assertTrue(ordered(applied,
+            "giveUp(app, before.home, BackupRules.Hello.ACTIVE, why = \"another home node chosen\")",
+            "giveUp(app, gone, BackupRules.Hello(active = before.activated),",
+            "inStep(app, \"Settings changed\")"))
+        val store = File("src/main/kotlin/com/newendian/retichat/ui/settings/SettingsStore.kt").readText()
+        assertTrue(ordered(store, "if (plan.rfedNode || plan.backup) backupBefore = RfedBackup.snapshot(app)",
+            "app.rfedChannelClient.moveChannels(offOldNode = it.home, why = \"on the home node given up\")",
+            "StackRuntime.restart(app)", "RfedBackup.applied(app, before)"))
+        // Today's /forget without the pull is gone.
+        assertFalse(src("service/RfedNotifyRegistrar.kt").contains("fun deregisterFrom("))
+    }
+
+    // ── Kept across restarts ──
+
+    @Test
+    fun whatTheBackupNeedsIsKeptAcrossRestarts() {
+        val prefs = src("service/UserPreferences.kt")
+        for (kept in listOf(
+            "getBoolean(\"rfed_backup_on\", true)",
+            "getString(\"rfed_backup_node\", \"\")",
+            "getString(\"rfed_backup_auto\", \"\")",
+            "getBoolean(\"rfed_backup_activated\", false)",
+            "getLong(\"rfed_home_heard_at\", 0L)",
+            "getString(\"rfed_backup_brought\", null)",
+        )) {
+            assertTrue(kept, prefs.contains(kept))
+        }
+        // The stack's stop ends this run's steps; what is kept stays.
+        val stop = member(backup, "fun onStackStopped(")
+        assertFalse(stop.contains("UserPreferences.set"))
+        assertTrue(src("service/StackRuntime.kt").contains("RfedLink.reset()\n        RfedBackup.onStackStopped()"))
+    }
+}

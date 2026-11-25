@@ -1531,7 +1531,8 @@ class ChatRepository(
         // RFed-derived hash is the only one we know is reachable
         // because we already have a path to its rfed.notify aspect.
         val derivedFromRfed: String = run {
-            val rfedId = UserPreferences.getEffectiveRfedNodeIdentityHash(appContext)
+            // The RFed node in use: home, or the backup while it is activated (RFed.md §7.3).
+            val rfedId = com.newendian.retichat.service.RfedBackup.nodeInUse(appContext)
             if (rfedId.length == 32) {
                 com.newendian.retichat.service.FcmTokenRegistrar
                     .rnsDestHash(rfedId, "lxmf", listOf("propagation"))
@@ -1550,7 +1551,7 @@ class ChatRepository(
         // the router then opens no link to its lxmf.propagation when it is given
         // the node, and the send goes on rfed.link (RfedPropagationCarrier).
         (appContext.applicationContext as? com.newendian.retichat.RetichatApp)?.let { app ->
-            com.newendian.retichat.service.RfedPropagationCarrier.sync(app, UserPreferences.getEffectiveRfedNodeIdentityHash(appContext))
+            com.newendian.retichat.service.RfedPropagationCarrier.sync(app, com.newendian.retichat.service.RfedBackup.nodeInUse(appContext))
         }
         if (!RetichatBridge.routerSetPropagationNode(routerHandle, nodeHash)) {
             Log.w(TAG, "setPropagationNode failed: ${RetichatBridge.lastError()}")

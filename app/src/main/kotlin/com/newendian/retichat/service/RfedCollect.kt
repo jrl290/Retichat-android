@@ -22,14 +22,21 @@ import kotlinx.coroutines.launch
  * One collection at a time. A link that opens while one runs was opened by
  * it, and is covered by it; a wake while one runs may name a message stored
  * after its pulls passed, so the collection runs once more when it ends.
+ *
+ * A wake names its node, home or the backup (§7.3): the collection goes there
+ * ([RfedBackup.collect]), and when home cannot be linked, to the backup.
  */
 object RfedCollect {
     private const val TAG = "RfedCollect"
 
     private val turns = Turns()
 
-    /** Collect, unless a collection runs. [why] is for the log; [linkOpened]: asked by a link opening. */
-    fun request(app: RetichatApp, why: String, linkOpened: Boolean = false) {
+    /** The node the last wake named, for the collection that covers it (RfedBackup.nodeNamed). */
+    private val named = java.util.concurrent.atomic.AtomicReference<String?>(null)
+
+    /** Collect, unless a collection runs. [why] is for the log; [linkOpened]: asked by a link opening; [node]: the node a wake named. */
+    fun request(app: RetichatApp, why: String, linkOpened: Boolean = false, node: String? = null) {
+        if (node != null) named.set(node)
         if (!turns.ask(linkOpened)) return
         app.applicationScope.launch(Dispatchers.IO) {
             var reason = why
@@ -87,13 +94,13 @@ object RfedCollect {
     }
 
     /**
-     * The hello on the home node's link, said again or on a link opened for it:
-     * its answer lists what waits, and [RfedHello] pulls it in James's order
-     * (RFed-spec-next RFed.md §3.2). Returns when that run has ended.
+     * The hello on the home node's link, or the backup's when a wake named it
+     * (§7.3), said again or on a link opened for it: its answer lists what
+     * waits, and [RfedHello] pulls it in James's order (RFed-spec-next RFed.md
+     * §3.2). Returns when that run has ended.
      */
     private suspend fun collect(app: RetichatApp, why: String) {
-        val node = UserPreferences.getEffectiveRfedNodeIdentityHash(app)
         Log.i(TAG, "collecting ($why): the hello says what waits")
-        RfedHello.collect(app, node)
+        RfedBackup.collect(app, named.getAndSet(null), why)
     }
 }

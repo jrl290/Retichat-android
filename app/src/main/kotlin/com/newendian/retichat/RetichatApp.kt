@@ -209,7 +209,7 @@ class RetichatApp : Application() {
             delay(initialDelayMs)
             var lastPollMs = 0L
             while (isActive) {
-                val node = UserPreferences.getEffectiveRfedNodeIdentityHash(this@RetichatApp)
+                val node = com.newendian.retichat.service.RfedBackup.nodeInUse(this@RetichatApp)
                 val interval = if (RfedLink.holdsNoLink(node)) WOKEN_POLL_INTERVAL_MS else 0L
                 val now = SystemClock.elapsedRealtime()
                 if (lastPollMs == 0L || now - lastPollMs >= interval) {

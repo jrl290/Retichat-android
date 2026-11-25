@@ -329,6 +329,26 @@ pub extern "system" fn Java_com_newendian_retichat_bridge_RetichatBridge_nativeR
     }
 }
 
+/// `nativeRfedOnNodeHeard(callback: RfedJsonCallback): Int`: each node's
+/// `rfed.link` announce heard, a path response included, to the callback as
+/// `{"node", "link", "name", "version", "backup", "usable", "hops"}` (hops null
+/// when no path is held): the app chooses its backup node from these (§7.3).
+/// One for the process. 0, or -1.
+#[no_mangle]
+pub extern "system" fn Java_com_newendian_retichat_bridge_RetichatBridge_nativeRfedOnNodeHeard(
+    env: JNIEnv,
+    _class: JClass,
+    callback: JObject,
+) -> jint {
+    match json_callback(&env, &callback) {
+        Ok(heard) => {
+            rfed_app::on_node_heard(heard);
+            0
+        }
+        Err(e) => fail(e, -1),
+    }
+}
+
 /// `nativeRfedDistroAppData(announceName: ByteArray?): ByteArray?`: the app_data
 /// of the Distro's announce, which the standard leaves to the clients (§5.2):
 /// today's `[announce name | nil, nil, [SF_RFED_DISTRO]]`, the name cleaned

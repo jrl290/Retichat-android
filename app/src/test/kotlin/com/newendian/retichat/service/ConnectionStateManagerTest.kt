@@ -102,16 +102,17 @@ class ConnectionStateManagerTest {
     @Test
     fun aWakeCollectsThroughTheHomeNodesHelloAndItsLxmfGoesOnRfedLink() {
         // RFed-spec-next RFed.md §3.2, §8: a wake no longer reopens a link to
-        // the node's lxmf.propagation for its own pull. The home node's hello
-        // says what waits; LXMF held for this device is fetched at the home
-        // node only, on rfed.link (the carrier), held for the whole sync.
+        // the node's lxmf.propagation for its own pull. The hello of the node
+        // the wake names (home, or the backup, §7.3) says what waits; LXMF
+        // held for this device is fetched at the node in use only, on
+        // rfed.link (the carrier), held for the whole sync.
         val wakeWorker = sourceFile("src/main/kotlin/com/newendian/retichat/service/WakeWorker.kt")
         val hello = sourceFile("src/main/kotlin/com/newendian/retichat/service/RfedHello.kt")
         val propagation = sourceFile("src/main/kotlin/com/newendian/retichat/service/PropagationSync.kt")
 
-        assertTrue(wakeWorker.contains("RfedHello.collect(app, home)"))
+        assertTrue(wakeWorker.contains("RfedBackup.collect(app, named, \"wake \$id\")"))
         assertFalse(wakeWorker.contains("requireFreshTransport = true"))
-        assertTrue(hello.contains("if (home && first.fetchLxmf) PropagationSync.runOnce(app)"))
+        assertTrue(hello.contains("if (pulls && first.fetchLxmf && node == RfedBackup.nodeInUse(app)) PropagationSync.runOnce(app)"))
         assertTrue(propagation.contains("RfedPropagationCarrier.sync(app, rfedNode)?.contentEquals(nodeHash) == true"))
         assertTrue(propagation.contains("RfedLink.holding(rfedNode) { requestAndFollow(context, routerHandle, identityHandle, nodeHash) }"))
     }

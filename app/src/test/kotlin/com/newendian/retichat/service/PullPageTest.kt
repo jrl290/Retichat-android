@@ -127,6 +127,8 @@ class PullPageTest {
             "service/RfedLink.kt" to "private val scope = CoroutineScope(",
             // What follows the hello: the Distro's queue, LXMF and the channels pulled (§3.2).
             "service/RfedHello.kt" to "private val scope = CoroutineScope(",
+            // The backup's runs: in step, the switch over and back, a node given up (§7).
+            "service/RfedBackup.kt" to "private val scope = CoroutineScope(",
             // The repository's and the channel client's scope.
             "RetichatApp.kt" to "val applicationScope = CoroutineScope(",
         )) {
@@ -136,7 +138,7 @@ class PullPageTest {
         // rfed.link's ACTIVE edge and the hello's answer run on those scopes.
         val link = src("service/RfedLink.kt")
         val ensure = between(link, "suspend fun ensure(", "    /**")
-        assertTrue(ensure.contains("scope.launch { helloAnswered(app, node, json) }"))
+        assertTrue(between(link, "private fun heardHello(", "    /**").contains("scope.launch { helloAnswered(app, node, answer, waits) }"))
         assertTrue(ensure.contains("scope.launch { onActive(app, node) }"))
         assertTrue(between(src("service/RfedHello.kt"), "fun take(", "    /**").contains("scope.launch {"))
     }

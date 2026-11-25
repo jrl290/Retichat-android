@@ -154,6 +154,10 @@ object DistroManager {
         _holding.value = if (gone) DistroHolding.None else DistroHolding.StoredNotLoaded
         if (gone) Log.i(TAG, "distro identity forgotten")
         else Log.e(TAG, "distro identity unloaded, but its key file could not be deleted: it is still held here")
+        // The backup node holds the Distro as home does: brought in step, it removes it (RFed.md §7.1).
+        (context.applicationContext as? com.newendian.retichat.RetichatApp)?.let {
+            RfedBackup.registrationsChanged(it, "the Distro forgotten")
+        }
     }
 
     /**

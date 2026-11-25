@@ -475,7 +475,8 @@ object DistroOutboxRuntime {
         fun rfedCarrier(): String? {
             val node = node() ?: return null
             if (!RfedPropagationCarrier.carries(node)) return null
-            return UserPreferences.getEffectiveRfedNodeIdentityHash(context).takeIf { it.length == 32 }
+            // The node in use: home, or the backup while it is activated (RFed.md §7.3).
+            return RfedBackup.nodeInUse(context).takeIf { it.length == 32 }
         }
 
         /** The destination whose link the uploads go on, and whose link events the outbox follows. */

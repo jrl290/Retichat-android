@@ -217,6 +217,54 @@ object UserPreferences {
             .apply()
     }
 
+    // ── RFed backup (RFed-spec-next RFed.md §7; RfedBackup) ───────────
+
+    /** Backup on (the default) or off: with it off the device registers at no second node (§7.3). */
+    fun isRfedBackupOn(context: Context): Boolean = prefs(context).getBoolean("rfed_backup_on", true)
+    fun setRfedBackupOn(context: Context, on: Boolean) {
+        prefs(context).edit().putBoolean("rfed_backup_on", on).apply()
+    }
+
+    /** The backup node the user chose in Settings (32 hex), or empty: the automatic one. */
+    fun getRfedBackupNodeIdentityHash(context: Context): String =
+        normalizedHex(prefs(context).getString("rfed_backup_node", ""))
+    fun setRfedBackupNodeIdentityHash(context: Context, hex: String) {
+        prefs(context).edit().putString("rfed_backup_node", normalizedHex(hex)).apply()
+    }
+
+    /** The automatic choice of the backup node, once made (§7.3: the nearest node whose announce says backup), or empty. */
+    fun getRfedBackupAuto(context: Context): String = normalizedHex(prefs(context).getString("rfed_backup_auto", ""))
+    fun setRfedBackupAuto(context: Context, hex: String) {
+        prefs(context).edit().putString("rfed_backup_auto", normalizedHex(hex)).apply()
+    }
+
+    /** The backup node: the user's choice, else the automatic one; never home; none while backup is off (BackupRules.backupOf). */
+    fun getRfedBackupNode(context: Context): String? = BackupRules.backupOf(
+        on = isRfedBackupOn(context),
+        chosen = getRfedBackupNodeIdentityHash(context),
+        automatic = getRfedBackupAuto(context),
+        home = getEffectiveRfedNodeIdentityHash(context),
+    )
+
+    /** The backup registration is activated (§7.3): an active hello was accepted there and no silent one since. */
+    fun isRfedBackupActivated(context: Context): Boolean = prefs(context).getBoolean("rfed_backup_activated", false)
+    fun setRfedBackupActivated(context: Context, activated: Boolean) {
+        prefs(context).edit().putBoolean("rfed_backup_activated", activated).apply()
+    }
+
+    /** When the device last heard from its home node (an answer or a push on its link there), ms since 1970; 0: never. */
+    fun getRfedHomeHeardAt(context: Context): Long = prefs(context).getLong("rfed_home_heard_at", 0L)
+    fun setRfedHomeHeardAt(context: Context, at: Long) {
+        prefs(context).edit().putLong("rfed_home_heard_at", at).apply()
+    }
+
+    /** What was last brought to the backup: its node, that hello's time and the lists (BackupRules.Brought), or null. */
+    internal fun getRfedBackupBrought(context: Context): BackupRules.Brought? =
+        BackupRules.Brought.read(prefs(context).getString("rfed_backup_brought", null))
+    internal fun setRfedBackupBrought(context: Context, brought: BackupRules.Brought?) {
+        prefs(context).edit().putString("rfed_backup_brought", brought?.written()).apply()
+    }
+
     // ── RFed's standard, version 3: the move from today's protocol ─────
 
     /** The push token's old-form removal was proved by the bridge (RFed §11.4): the new form may go. */

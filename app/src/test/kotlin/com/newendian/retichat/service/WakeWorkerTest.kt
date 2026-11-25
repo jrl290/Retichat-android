@@ -136,9 +136,10 @@ class WakeWorkerTest {
     /**
      * RFed-spec-next RFed.md §6.3, §6.4: an FCM push carries the wake,
      * encrypted to this device's alias; the worker opens it with the alias,
-     * acts on none that names a node this device does not use, and then
-     * collects through the home node's hello (§3.2). The worker needs the
-     * Android runtime and the JNI, so this is checked in the source.
+     * acts on none that names a node this device does not use, its home or
+     * its backup (§7.3), and then collects through the hello of the node it
+     * names (§3.2). The worker needs the Android runtime and the JNI, so this
+     * is checked in the source.
      */
     @Test
     fun aPushsWakeIsOpenedWithTheAliasAndActedOnOnlyWhenItNamesHome() {
@@ -150,12 +151,13 @@ class WakeWorkerTest {
         for (step in listOf(
             "inputData.getString(KEY_WAKE)",
             "val alias = RfedNotifyRegistrar.aliasHandle",
-            "val homes = listOfNotNull(RfedLink.destHash(home))",
+            "val homes = RfedBackup.wakeNodes(applicationContext)",
             "RfedProtocol.openWake(alias, encrypted, homes)",
             "MeshWake.parse(it)",
-            "!wake.namesHome -> {",
+            "named = wake?.let { RfedBackup.nodeNamed(applicationContext, it.node) }",
+            "named == null -> {",
             "return@wake",
-            "RfedHello.collect(app, home)",
+            "RfedBackup.collect(app, named, \"wake \$id\")",
         )) {
             val at = doWork.indexOf(step, from)
             assertTrue("\"$step\" in order", at >= 0)

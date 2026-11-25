@@ -376,9 +376,12 @@ object StackRuntime {
 
         // The home node's link: its hello makes it this device's link there,
         // and LXMF messages are pushed on it (§3.2, §3.4); without it RFed
-        // can reach a running app only by FCM push.
+        // can reach a running app only by FCM push. When it cannot be made,
+        // the backup node takes over (§7.3, RfedBackup).
         runCatching { PropagationStream.start(app, routerHandle, identityHandle, selfDestHash) }
             .onFailure { Log.e(TAG, "PropagationStream.start failed", it) }
+        runCatching { RfedBackup.atStart(app) }
+            .onFailure { Log.e(TAG, "RfedBackup.atStart failed", it) }
 
         // The links to the nodes of the persisted channels: each one's hello
         // brings the node and this device in step, the Distro's queue first
@@ -473,6 +476,7 @@ object StackRuntime {
 
         PropagationStream.stop()
         RfedLink.reset()
+        RfedBackup.onStackStopped()
 
         if (selfDestHash.isNotEmpty()) {
             runCatching { RetichatBridge.transportUnpublishDestination(selfDestHash) }
@@ -598,21 +602,22 @@ object StackRuntime {
     /**
      * A wake RFed sent to this device's own wake address over the mesh
      * (MeshWake), opened with the alias, on a Transport thread. A wake that
-     * names no node of this device's is ignored (§6.3), as is a channel wake
-     * for a channel not joined here; any other collects what RFed holds, as
-     * the home node's hello lists it ([RfedCollect]). One line in the log for
-     * each.
+     * names no node of this device's, its home or its backup (§6.3, §7.3), is
+     * ignored, as is a channel wake for a channel not joined here; any other
+     * collects what RFed holds, as the hello of the node it names lists it
+     * ([RfedCollect]). One line in the log for each.
      */
     private fun onMeshWake(app: RetichatApp, opened: String) {
         val wake = MeshWake.parse(opened)
         val channelHash = wake?.channel
+        val named = wake?.let { RfedBackup.nodeNamed(app, it.node) }
         when {
             wake == null -> Log.i(MeshWake.TAG, "Mesh wake: not one this alias opens, ignored")
-            !wake.namesHome -> Log.i(MeshWake.TAG, "Mesh wake naming another node, ignored")
+            named == null -> Log.i(MeshWake.TAG, "Mesh wake naming another node, ignored")
             channelHash == null -> {
                 val message = wake.message?.toHex()?.take(16) ?: "-"
                 Log.i(MeshWake.TAG, "Mesh wake from RFed for message $message: collecting")
-                RfedCollect.request(app, "a wake for message $message")
+                RfedCollect.request(app, "a wake for message $message", node = named)
             }
             else -> app.applicationScope.launch(Dispatchers.IO) {
                 val channelHex = channelHash.toHex()
@@ -623,7 +628,7 @@ object StackRuntime {
                     return@launch
                 }
                 Log.i(MeshWake.TAG, "Mesh wake from RFed for channel '${channel.channelName}': collecting")
-                RfedCollect.request(app, "a wake for channel '${channel.channelName}'")
+                RfedCollect.request(app, "a wake for channel '${channel.channelName}'", node = named)
             }
         }
     }

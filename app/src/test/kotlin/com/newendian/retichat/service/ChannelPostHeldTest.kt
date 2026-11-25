@@ -55,7 +55,8 @@ class ChannelPostHeldTest {
             // Its echo came meanwhile: it is the post, SENT, and not held.
             "heldPosts.remove(optimisticId)",
             "return true",
-            "RfedLink.ensure(app, channel.rfedNodeIdentityHashHex)",
+            // The node serving the channel: the backup while it is activated (RFed.md §7.3).
+            "RfedLink.ensure(app, servedBy(channel))",
             "return true",
         )
         // Its entry awaiting the answer stays, for its echo.
