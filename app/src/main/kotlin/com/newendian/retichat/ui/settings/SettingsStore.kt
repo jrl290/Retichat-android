@@ -43,8 +43,9 @@ class AppSettingsStore(private val app: RetichatApp) : SettingsStore {
         localNetwork = UserPreferences.isAutoInterfaceEnabled(app),
         rtnodeBluetooth = UserPreferences.isRtnodeBluetoothEnabled(app),
         interfaces = emptyList(),
-        // RFed.md §7: the switch, and the user's backup node (empty: the automatic one).
+        // RFed.md §7: the switch, "Automatic backup node", and the user's backup node.
         backupOn = UserPreferences.isRfedBackupOn(app),
+        backupAutomatic = UserPreferences.isRfedBackupAutomatic(app),
         backupNodeHash = UserPreferences.getRfedBackupNodeIdentityHash(app),
     )
 
@@ -72,12 +73,13 @@ class AppSettingsStore(private val app: RetichatApp) : SettingsStore {
         }
         if (plan.backup) {
             UserPreferences.setRfedBackupOn(app, draft.backupOn)
-            if (!draft.backupNodeHash.equals(UserPreferences.getRfedBackupNodeIdentityHash(app), ignoreCase = true)) {
-                // §7.3: the automatic choice is kept until the user changes
-                // the backup; with the field emptied again, a new one is made.
-                UserPreferences.setRfedBackupNodeIdentityHash(app, draft.backupNodeHash)
-                UserPreferences.setRfedBackupAuto(app, "")
-            }
+            UserPreferences.setRfedBackupAutomatic(app, draft.backupAutomatic)
+            UserPreferences.setRfedBackupNodeIdentityHash(app, draft.backupNodeHash)
+        }
+        // The node home named is kept until the backup settings change, or
+        // it is home now: then home is asked again (RfedBackup.applied).
+        if (plan.backup || UserPreferences.getRfedBackupAuto(app).equals(stored.rfedNodeHash, ignoreCase = true)) {
+            UserPreferences.setRfedBackupAuto(app, "")
         }
         if (plan.lxmfPropOverride) UserPreferences.setRfedLxmfPropOverride(app, draft.lxmfPropOverride)
         if (plan.defaultTcp) UserPreferences.setDefaultTcpEnabled(app, draft.defaultTcp)

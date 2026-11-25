@@ -166,9 +166,21 @@ object RfedProtocol {
     /**
      * [heard] on each node's `rfed.link` announce heard, a path response
      * included (§2): `{"node", "link", "name", "version", "backup", "usable",
-     * "hops"}`, hops null when no path is held. The automatic choice of the
-     * backup node is made from these (§7.3). One for the process.
+     * "hops"}`, hops null when no path is held. Home's, and the path response
+     * of the node home named as the backup ([backupNamed]). One for the
+     * process.
      */
     fun onNodeHeard(heard: (String) -> Unit): Boolean =
         RetichatBridge.nativeRfedOnNodeHeard(RfedJsonCallback { heard(it) }) == 0
+
+    /**
+     * The node at [linkHex] that home named as the backup (`/backup`), as
+     * [onNodeHeard] gives a node, when Reticulum holds its announce; else
+     * null, once its path is asked for: the path response then comes to
+     * [onNodeHeard] (app-links rfed_app::backup_named).
+     */
+    fun backupNamed(linkHex: String): JSONObject? {
+        val link = bytes(linkHex)?.takeIf { it.size == 16 } ?: return null
+        return json(RetichatBridge.nativeRfedBackupNamed(link))
+    }
 }

@@ -558,6 +558,7 @@ object RetichatBridge {
     external fun nativeRfedOldTokenRemoval(bridge: ByteArray, apple: Boolean, device: ByteArray, callback: RfedFlagCallback): Int
     external fun nativeRfedOnPropagationHeard(callback: RfedJsonCallback): Int
     external fun nativeRfedOnNodeHeard(callback: RfedJsonCallback): Int
+    external fun nativeRfedBackupNamed(link: ByteArray): String?
 
     private external fun nativeRouterSetPropagationNode(router: Long, destHash: ByteArray): Int
     private external fun nativeRouterRequestMessages(router: Long, identity: Long): Int

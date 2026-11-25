@@ -225,24 +225,34 @@ object UserPreferences {
         prefs(context).edit().putBoolean("rfed_backup_on", on).apply()
     }
 
-    /** The backup node the user chose in Settings (32 hex), or empty: the automatic one. */
+    /**
+     * "Automatic backup node", on by default: the backup is the node home
+     * names when asked (`/backup`; James, 2026-11-25). Off: the user's choice.
+     */
+    fun isRfedBackupAutomatic(context: Context): Boolean = prefs(context).getBoolean("rfed_backup_automatic", true)
+    fun setRfedBackupAutomatic(context: Context, on: Boolean) {
+        prefs(context).edit().putBoolean("rfed_backup_automatic", on).apply()
+    }
+
+    /** The backup node the user chose in Settings (32 hex), used with "Automatic backup node" off; or empty: none. */
     fun getRfedBackupNodeIdentityHash(context: Context): String =
         normalizedHex(prefs(context).getString("rfed_backup_node", ""))
     fun setRfedBackupNodeIdentityHash(context: Context, hex: String) {
         prefs(context).edit().putString("rfed_backup_node", normalizedHex(hex)).apply()
     }
 
-    /** The automatic choice of the backup node, once made (§7.3: the nearest node whose announce says backup), or empty. */
+    /** The node home named as the backup, once taken (RfedBackup.take), or empty. */
     fun getRfedBackupAuto(context: Context): String = normalizedHex(prefs(context).getString("rfed_backup_auto", ""))
     fun setRfedBackupAuto(context: Context, hex: String) {
         prefs(context).edit().putString("rfed_backup_auto", normalizedHex(hex)).apply()
     }
 
-    /** The backup node: the user's choice, else the automatic one; never home; none while backup is off (BackupRules.backupOf). */
+    /** The backup node: the node home named, or the user's choice; never home; none while backup is off (BackupRules.backupOf). */
     fun getRfedBackupNode(context: Context): String? = BackupRules.backupOf(
         on = isRfedBackupOn(context),
+        automatic = isRfedBackupAutomatic(context),
         chosen = getRfedBackupNodeIdentityHash(context),
-        automatic = getRfedBackupAuto(context),
+        named = getRfedBackupAuto(context),
         home = getEffectiveRfedNodeIdentityHash(context),
     )
 

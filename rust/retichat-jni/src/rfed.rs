@@ -332,8 +332,8 @@ pub extern "system" fn Java_com_newendian_retichat_bridge_RetichatBridge_nativeR
 /// `nativeRfedOnNodeHeard(callback: RfedJsonCallback): Int`: each node's
 /// `rfed.link` announce heard, a path response included, to the callback as
 /// `{"node", "link", "name", "version", "backup", "usable", "hops"}` (hops null
-/// when no path is held): the app chooses its backup node from these (§7.3).
-/// One for the process. 0, or -1.
+/// when no path is held): home's, and the path response of the node home
+/// named as the backup (`nativeRfedBackupNamed`). One for the process. 0, or -1.
 #[no_mangle]
 pub extern "system" fn Java_com_newendian_retichat_bridge_RetichatBridge_nativeRfedOnNodeHeard(
     env: JNIEnv,
@@ -347,6 +347,23 @@ pub extern "system" fn Java_com_newendian_retichat_bridge_RetichatBridge_nativeR
         }
         Err(e) => fail(e, -1),
     }
+}
+
+/// `nativeRfedBackupNamed(link: ByteArray): String?`: the node at `link` that
+/// home named as the backup (`/backup`), as `nativeRfedOnNodeHeard` gives a
+/// node, when Reticulum holds its announce; else `"null"`, once its path is
+/// asked for (`rfed_app::backup_named`). Null for a link that is not 16 bytes.
+#[no_mangle]
+pub extern "system" fn Java_com_newendian_retichat_bridge_RetichatBridge_nativeRfedBackupNamed(
+    env: JNIEnv,
+    _class: JClass,
+    link: JByteArray,
+) -> jstring {
+    let link = jbytes_to_vec(&env, &link);
+    if link.len() != 16 {
+        return fail("link: 16 bytes wanted", std::ptr::null_mut());
+    }
+    out_string(&env, rfed_app::backup_named(&link).to_string())
 }
 
 /// `nativeRfedDistroAppData(announceName: ByteArray?): ByteArray?`: the app_data

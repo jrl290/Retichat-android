@@ -12,9 +12,10 @@ import com.newendian.retichat.service.UserPreferences
  * the copy changed asks first.
  *
  * [rfedNodeHash] is the node in use as the field shows it (the default when
- * none is set). [backupOn] and [backupNodeHash] are the backup's (RFed-spec-next
- * RFed.md §7; the plan's §7, "Settings"): the switch, on by default, and the
- * user's backup node, empty for the automatic one. [interfaces] are the
+ * none is set). [backupOn], [backupAutomatic] and [backupNodeHash] are the
+ * backup's (RFed-spec-next RFed.md §7; the plan's §7, "Settings"): the switch,
+ * on by default; "Automatic backup node", on by default, for the node the RFed
+ * node names; and the user's backup node, used with it off. [interfaces] are the
  * custom interfaces in page order; one added since the last Apply has a
  * negative id until Apply inserts it.
  */
@@ -30,6 +31,7 @@ data class SettingsValues(
     val rtnodeBluetooth: Boolean,
     val interfaces: List<InterfaceConfigEntity>,
     val backupOn: Boolean = true,
+    val backupAutomatic: Boolean = true,
     val backupNodeHash: String = "",
 ) {
     /**
@@ -39,9 +41,10 @@ data class SettingsValues(
     val valid: Boolean
         get() = isHex32OrEmpty(rfedNodeHash) && isHex32OrEmpty(lxmfPropOverride) && backupNodeProblem == null
 
-    /** What is wrong with the backup node field, in the page's words, or null. */
+    /** What is wrong with the backup node field, in the page's words, or null; nothing while the field is not shown. */
     val backupNodeProblem: String?
         get() = when {
+            !backupOn || backupAutomatic -> null
             !isHex32OrEmpty(backupNodeHash) -> "32 hexadecimal characters, or empty"
             backupNodeHash.isNotEmpty() && backupNodeHash.equals(rfedNodeOrDefault(rfedNodeHash), ignoreCase = true) ->
                 "This is your RFed node. The backup node is another one."
@@ -85,9 +88,10 @@ data class SettingsValues(
  * custom interfaces). [rtnodeBluetooth]: started or stopped on the running
  * stack with no restart, unless the restart does it. Names apply at once
  * through the router (DisplayNameSettings), the privacy filter at the next
- * delivery. [backup]: the backup switch or node changed, applied on the
- * running stack with no restart (RfedBackup.applied): a node given up is
- * told to forget this device, and the backup now chosen brought in step.
+ * delivery. [backup]: the backup switch, "Automatic backup node" or the node
+ * changed, applied on the running stack with no restart (RfedBackup.applied):
+ * a node given up is told to forget this device, the backup now chosen
+ * brought in step, and with automatic on the RFed node asked for one.
  */
 data class ApplyPlan(
     val names: List<DisplayNameSettings.Kind>,
@@ -120,7 +124,8 @@ fun planApply(saved: SettingsValues, draft: SettingsValues): ApplyPlan {
         deletedInterfaceIds = saved.interfaces.map { it.id }.filter { it !in draftIds },
         // New (negative id) or changed since the last Apply.
         savedInterfaces = draft.interfaces.filter { savedById[it.id] != it },
-        backup = draft.backupOn != saved.backupOn || !draft.backupNodeHash.equals(saved.backupNodeHash, ignoreCase = true),
+        backup = draft.backupOn != saved.backupOn || draft.backupAutomatic != saved.backupAutomatic ||
+            !draft.backupNodeHash.equals(saved.backupNodeHash, ignoreCase = true),
     )
 }
 

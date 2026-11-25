@@ -97,9 +97,10 @@ class SettingsApplyTest {
     @Test
     fun theBackupIsOnByDefaultAndItsChangesApplyWithNoRestart() {
         assertTrue(saved.backupOn)
-        assertEquals("empty: the automatic one", "", saved.backupNodeHash)
+        assertTrue("automatic by default: the RFed node names the backup (James, 2026-11-25)", saved.backupAutomatic)
+        assertEquals("", saved.backupNodeHash)
         val node = "0123456789abcdef0123456789abcdef"
-        for (draft in listOf(saved.copy(backupOn = false), saved.copy(backupNodeHash = node))) {
+        for (draft in listOf(saved.copy(backupOn = false), saved.copy(backupAutomatic = false), saved.copy(backupNodeHash = node))) {
             val plan = planApply(saved, draft)
             assertTrue(draft.toString(), plan.backup)
             assertFalse("the running stack takes it, with no restart", plan.restart)
@@ -111,25 +112,34 @@ class SettingsApplyTest {
     @Test
     fun theBackupNodeIsEmptyOr32HexAndNeverTheRfedNode() {
         val node = "0123456789abcdef0123456789abcdef"
-        assertTrue(saved.copy(backupNodeHash = node).valid)
-        assertNull(saved.backupNodeProblem)
-        assertFalse(saved.copy(backupNodeHash = "abc").valid)
-        assertEquals("32 hexadecimal characters, or empty", saved.copy(backupNodeHash = "abc").backupNodeProblem)
+        // The field is the user's with "Automatic backup node" off.
+        val manual = saved.copy(backupAutomatic = false)
+        assertTrue(manual.copy(backupNodeHash = node).valid)
+        assertNull(manual.backupNodeProblem)
+        assertFalse(manual.copy(backupNodeHash = "abc").valid)
+        assertEquals("32 hexadecimal characters, or empty", manual.copy(backupNodeHash = "abc").backupNodeProblem)
         // §7.3: never home, the default node too when the field is empty.
-        val home = saved.copy(rfedNodeHash = "", backupNodeHash = UserPreferences.DEFAULT_RFED_NODE_IDENTITY_HASH)
+        val home = manual.copy(rfedNodeHash = "", backupNodeHash = UserPreferences.DEFAULT_RFED_NODE_IDENTITY_HASH)
         assertFalse(home.valid)
         assertEquals("This is your RFed node. The backup node is another one.", home.backupNodeProblem)
-        assertFalse(saved.copy(rfedNodeHash = node, backupNodeHash = node.uppercase()).valid)
+        assertFalse(manual.copy(rfedNodeHash = node, backupNodeHash = node.uppercase()).valid)
+        // Not shown while automatic, or while backup is off: it holds nothing up.
+        assertNull(saved.copy(backupNodeHash = "abc").backupNodeProblem)
+        assertNull(manual.copy(backupOn = false, backupNodeHash = "abc").backupNodeProblem)
     }
 
     @Test
     fun theBackupIsReadSavedAndShownUnderTheRfedNode() {
         assertTrue(store.contains("backupOn = UserPreferences.isRfedBackupOn(app),"))
+        assertTrue(store.contains("backupAutomatic = UserPreferences.isRfedBackupAutomatic(app),"))
         assertTrue(store.contains("backupNodeHash = UserPreferences.getRfedBackupNodeIdentityHash(app),"))
         assertInOrder(store, "if (plan.backup) {", "UserPreferences.setRfedBackupOn(app, draft.backupOn)",
-            "UserPreferences.setRfedBackupNodeIdentityHash(app, draft.backupNodeHash)")
-        // Under the node: the line while the backup is in use, the switch, and
-        // the field (empty: automatic, shown with the node chosen).
+            "UserPreferences.setRfedBackupAutomatic(app, draft.backupAutomatic)",
+            "UserPreferences.setRfedBackupNodeIdentityHash(app, draft.backupNodeHash)",
+            "if (plan.backup || UserPreferences.getRfedBackupAuto(app).equals(stored.rfedNodeHash, ignoreCase = true)) {",
+            "UserPreferences.setRfedBackupAuto(app, \"\")")
+        // Under the node: the line while the backup is in use, the switch,
+        // "Automatic backup node" with the node named, else the field.
         assertInOrder(
             screen,
             "private fun RfedConfigCard(",
@@ -138,13 +148,17 @@ class SettingsApplyTest {
             "Retichat is using your backup node \$backup until it can",
             "\"Backup node\"",
             "Switch(", "checked = backupOn,", "onCheckedChange = onBackupOnChange,",
-            "\"Backup RFed Node\"",
-            "placeholder = { Text(\"Automatic\") },",
-            "\"Automatic: \${backupState.automatic}\"",
+            "\"Automatic backup node\"",
+            "Switch(", "checked = backupAutomatic,", "onCheckedChange = onBackupAutomaticChange,",
+            "if (backupOn && backupAutomatic) {",
+            "backupState.automatic ?: \"Not named yet: your RFed node is asked when Retichat next reaches it\"",
+            "if (backupOn && !backupAutomatic) {",
+            "placeholder = { Text(\"Node Identity Hash\") },",
             "isError = backupProblem != null,",
             "\"LXMF Propagation\"",
         )
         assertTrue(screen.contains("onBackupOnChange = { on -> viewModel.edit { it.copy(backupOn = on) } },"))
+        assertTrue(screen.contains("onBackupAutomaticChange = { on -> viewModel.edit { it.copy(backupAutomatic = on) } },"))
         assertTrue(screen.contains("onBackupNodeHashChange = { hash -> viewModel.edit { it.copy(backupNodeHash = hash) } },"))
     }
 

@@ -144,11 +144,13 @@ fun SettingsScreen(
                     nodeHash = values.rfedNodeHash,
                     lxmfPropOverride = values.lxmfPropOverride,
                     backupOn = values.backupOn,
+                    backupAutomatic = values.backupAutomatic,
                     backupNodeHash = values.backupNodeHash,
                     backupProblem = values.backupNodeProblem,
                     onNodeHashChange = { hash -> viewModel.edit { it.copy(rfedNodeHash = hash) } },
                     onLxmfPropOverrideChange = { hash -> viewModel.edit { it.copy(lxmfPropOverride = hash) } },
                     onBackupOnChange = { on -> viewModel.edit { it.copy(backupOn = on) } },
+                    onBackupAutomaticChange = { on -> viewModel.edit { it.copy(backupAutomatic = on) } },
                     onBackupNodeHashChange = { hash -> viewModel.edit { it.copy(backupNodeHash = hash) } },
                 )
             }
@@ -1225,21 +1227,23 @@ private fun ServiceStatusCard(state: ServiceState) {
 /**
  * [nodeHash] and [lxmfPropOverride] are the page's values; Apply saves them
  * and restarts the stack. Under the node, its backup (RFed-spec-next RFed.md
- * §7; the plan's §7, "Settings"): the switch, the backup node field (empty
- * for the automatic one, shown with the node chosen), and a line saying which
- * node is in use while the backup is activated. Apply saves them, with no
- * restart.
+ * §7; the plan's §7, "Settings"): the switch; "Automatic backup node" (James,
+ * 2026-11-25), on for the node the RFed node names, shown once named; off for
+ * the backup node field; and a line saying which node is in use while the
+ * backup is activated. Apply saves them, with no restart.
  */
 @Composable
 private fun RfedConfigCard(
     nodeHash: String,
     lxmfPropOverride: String,
     backupOn: Boolean,
+    backupAutomatic: Boolean,
     backupNodeHash: String,
     backupProblem: String?,
     onNodeHashChange: (String) -> Unit,
     onLxmfPropOverrideChange: (String) -> Unit,
     onBackupOnChange: (Boolean) -> Unit,
+    onBackupAutomaticChange: (Boolean) -> Unit,
     onBackupNodeHashChange: (String) -> Unit,
 ) {
     val isDefaultNode = rfedNodeOrDefault(nodeHash) == UserPreferences.DEFAULT_RFED_NODE_IDENTITY_HASH
@@ -1338,6 +1342,46 @@ private fun RfedConfigCard(
 
             if (backupOn) {
                 Spacer(Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "Automatic backup node",
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            "Your RFed node names one for you",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = backupAutomatic,
+                        onCheckedChange = onBackupAutomaticChange,
+                    )
+                }
+            }
+
+            if (backupOn && backupAutomatic) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "Backup RFed Node",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    backupState.automatic ?: "Not named yet: your RFed node is asked when Retichat next reaches it",
+                    style = if (backupState.automatic != null) {
+                        MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
+                    } else {
+                        MaterialTheme.typography.bodySmall
+                    },
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            if (backupOn && !backupAutomatic) {
+                Spacer(Modifier.height(8.dp))
                 Text(
                     "Backup RFed Node",
                     style = MaterialTheme.typography.labelSmall,
@@ -1346,14 +1390,10 @@ private fun RfedConfigCard(
                 OutlinedTextField(
                     value = backupNodeHash,
                     onValueChange = { onBackupNodeHashChange(it.trim().lowercase()) },
-                    placeholder = { Text("Automatic") },
+                    placeholder = { Text("Node Identity Hash") },
                     supportingText = {
                         Text(
-                            backupProblem ?: when {
-                                backupNodeHash.isNotEmpty() -> "Your choice of backup node"
-                                backupState.automatic != null -> "Automatic: ${backupState.automatic}"
-                                else -> "Automatic: the nearest node that offers backup, once one is heard"
-                            },
+                            backupProblem ?: if (backupNodeHash.isNotEmpty()) "Your choice of backup node" else "Empty: no backup node",
                         )
                     },
                     singleLine = true,

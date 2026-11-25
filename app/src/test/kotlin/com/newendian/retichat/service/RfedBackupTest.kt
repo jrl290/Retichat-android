@@ -9,10 +9,10 @@ import java.io.File
 
 /**
  * Backup (RFed-spec-next RFed.md §7; app-links APPS-NEW-PROTOCOL-PLAN.md §7,
- * "How each client does it"): the choice of the backup node, the in-step run
+ * "How each client does it"): the backup node home names, the in-step run
  * at a silent hello, the switch over when home cannot be linked, the way back,
  * the wakes that name the backup, a node given up, and what is kept. The rules
- * are checked as they are ([BackupRules], [BackupChoice]); what needs the
+ * are checked as they are ([BackupRules]); what needs the
  * stack and the JNI is checked in the source, as the other RFed tests do.
  */
 class RfedBackupTest {
@@ -53,69 +53,91 @@ class RfedBackupTest {
     // ── The choice of the backup ──
 
     @Test
-    fun theBackupIsTheUsersChoiceElseTheAutomaticOneNeverHomeAndNoneWhileOff() {
-        assertEquals(a, BackupRules.backupOf(on = true, chosen = a, automatic = b, home = home))
-        assertEquals("the automatic one when none is chosen", b, BackupRules.backupOf(on = true, chosen = "", automatic = b, home = home))
-        assertEquals("written in capitals, the same node", a, BackupRules.backupOf(on = true, chosen = a.uppercase(), automatic = "", home = home))
-        assertNull("none while backup is off", BackupRules.backupOf(on = false, chosen = a, automatic = b, home = home))
-        assertNull("none known yet", BackupRules.backupOf(on = true, chosen = "", automatic = "", home = home))
-        // Never home: a choice that is home gives way to the automatic one, and that one is never home either.
-        assertEquals(b, BackupRules.backupOf(on = true, chosen = home, automatic = b, home = home))
-        assertNull(BackupRules.backupOf(on = true, chosen = "", automatic = home, home = home))
-        assertNull("not 32 hex", BackupRules.backupOf(on = true, chosen = "abc", automatic = "zz".repeat(16), home = home))
-        // UserPreferences takes it from these rules and nothing else.
-        assertTrue(src("service/UserPreferences.kt").contains("fun getRfedBackupNode(context: Context): String? = BackupRules.backupOf("))
+    fun theBackupIsTheNodeHomeNamedWhenAutomaticElseTheUsersChoiceNeverHomeAndNoneWhileOff() {
+        assertEquals("automatic: the node home named", b,
+            BackupRules.backupOf(on = true, automatic = true, chosen = a, named = b, home = home))
+        assertEquals("automatic off: the user's choice", a,
+            BackupRules.backupOf(on = true, automatic = false, chosen = a, named = b, home = home))
+        assertNull("automatic and none named yet: none, whatever the field holds",
+            BackupRules.backupOf(on = true, automatic = true, chosen = a, named = "", home = home))
+        assertNull("automatic off and the field empty: none",
+            BackupRules.backupOf(on = true, automatic = false, chosen = "", named = b, home = home))
+        assertEquals("written in capitals, the same node", a,
+            BackupRules.backupOf(on = true, automatic = false, chosen = a.uppercase(), named = "", home = home))
+        assertNull("none while backup is off", BackupRules.backupOf(on = false, automatic = true, chosen = a, named = b, home = home))
+        assertNull("never home", BackupRules.backupOf(on = true, automatic = true, chosen = "", named = home, home = home))
+        assertNull("never home", BackupRules.backupOf(on = true, automatic = false, chosen = home, named = b, home = home))
+        assertNull("not 32 hex", BackupRules.backupOf(on = true, automatic = true, chosen = "", named = "zz".repeat(16), home = home))
+        // UserPreferences takes it from these rules and nothing else; automatic is on by default.
+        val prefs = src("service/UserPreferences.kt")
+        assertTrue(prefs.contains("fun getRfedBackupNode(context: Context): String? = BackupRules.backupOf("))
+        assertTrue(prefs.contains("prefs(context).getBoolean(\"rfed_backup_automatic\", true)"))
     }
 
     @Test
-    fun theAutomaticChoiceIsTheNearestVersion3NodeThatSaysBackupOtherThanHome() {
-        val choice = BackupChoice()
-        assertNull("none heard yet", choice.choose(home))
-        choice.heard(a, hops = 3, backup = true, usable = true)
-        choice.heard(home, hops = 0, backup = true, usable = true)
-        choice.heard(b, hops = 1, backup = true, usable = true)
-        choice.heard(c, hops = 1, backup = true, usable = true)
-        choice.heard(d, hops = 0, backup = false, usable = true)
-        choice.heard("ee".repeat(16), hops = 0, backup = true, usable = false)
-        // Fewest hops, then the first heard; never home, never a node that
-        // says no backup, never one of another version (§2).
-        assertEquals(b, choice.choose(home))
-        assertFalse(choice.qualifies(home, home))
-        assertFalse(choice.qualifies(d, home))
-        assertFalse(choice.qualifies("ee".repeat(16), home))
-        // A node heard again keeps its place in the order, with its new hops.
-        choice.heard(c, hops = 1, backup = true, usable = true)
-        assertEquals(b, choice.choose(home))
-        choice.heard(c, hops = 0, backup = true, usable = true)
-        assertEquals(c, choice.choose(home))
-        // A node with no path held comes after every node with one.
-        val far = BackupChoice()
-        far.heard(a, hops = null, backup = true, usable = true)
-        far.heard(b, hops = 9, backup = true, usable = true)
-        assertEquals(b, far.choose(home))
-        assertEquals(a, far.choose(b))
+    fun homeIsAskedForTheBackupAfterAHelloItAnswersWhileNoneIsNamed() {
+        // James, 2026-11-25: "Have the phone query the RFed node for a backup node."
+        val ask = member(backup, "private fun askHome(")
+        assertTrue(ordered(
+            ask,
+            "if (!UserPreferences.isRfedBackupOn(app) || !UserPreferences.isRfedBackupAutomatic(app)) return",
+            "if (UserPreferences.getRfedBackupAuto(app).isNotEmpty()) return",
+            "if (!asking.compareAndSet(false, true)) return",
+            "RfedProtocol.request(mapOf(\"path\" to \"/backup\"))",
+            "RfedLink.request(app, home, \"/backup\", data)",
+            "named.set(link)",
+            "val held = RfedProtocol.backupNamed(link)",
+            "if (held != null) take(app, held)",
+            "asking.set(false)",
+        ))
+        // After each hello home answers, and after Settings change.
+        assertTrue(member(backup, "internal fun onHello(").contains("if (ok) askHome(app, node)"))
+        assertTrue(ordered(member(backup, "suspend fun applied("), "named.set(null)", "askHome(app, home)"))
+        // app-links' backup_named, through the JNI.
+        assertTrue(src("service/RfedProtocol.kt").contains("json(RetichatBridge.nativeRfedBackupNamed(link))"))
+        assertTrue(src("bridge/RetichatBridge.kt").contains("external fun nativeRfedBackupNamed(link: ByteArray): String?"))
+        val jni = File("../rust/retichat-jni/src/rfed.rs").readText()
+        assertTrue(ordered(jni, "fn Java_com_newendian_retichat_bridge_RetichatBridge_nativeRfedBackupNamed(",
+            "rfed_app::backup_named(&link).to_string()"))
     }
 
     @Test
-    fun aNodeThatAnswersNoBackupIsNotChosenAgainAndTheChoiceIsCleared() {
-        val choice = BackupChoice()
-        choice.heard(a, hops = 1, backup = true, usable = true)
-        choice.heard(b, hops = 2, backup = true, usable = true)
-        assertEquals(a, choice.choose(home))
-        choice.refused(a)
-        assertEquals(b, choice.choose(home))
-        // Its announce heard again in this run changes nothing.
-        choice.heard(a, hops = 0, backup = true, usable = true)
-        assertEquals(b, choice.choose(home))
+    fun theNodeNamedIsTakenWhenItIsOfThisStandardTakesBackupsAndDidNotRefuse() {
+        val take = member(backup, "private fun take(")
+        assertTrue(ordered(
+            take,
+            "if (link.isEmpty() || !named.compareAndSet(link, null)) return",
+            "!heard.optBoolean(\"usable\") ->",
+            "!heard.optBoolean(\"backup\") ->",
+            "node == home(app) ->",
+            "node in refused ->",
+            "UserPreferences.setRfedBackupAuto(app, node)",
+            "inStep(app, \"home named the backup node\")",
+        ))
+        // Its path response comes through app-links' on_node_heard, bound like on_propagation_heard.
+        assertTrue(member(backup, "private fun onNodeHeard(").contains("if (named.get() == o.optString(\"link\").lowercase()) take(app, o)"))
+        assertTrue(member(backup, "private fun listen(").contains("RfedProtocol.onNodeHeard { json -> onNodeHeard(app, json) }"))
+        assertTrue(src("service/RfedProtocol.kt").contains("RetichatBridge.nativeRfedOnNodeHeard(RfedJsonCallback { heard(it) }) == 0"))
+        assertTrue(src("bridge/RetichatBridge.kt").contains("external fun nativeRfedOnNodeHeard(callback: RfedJsonCallback): Int"))
+        val jni = File("../rust/retichat-jni/src/rfed.rs").readText()
+        assertTrue(ordered(jni, "fn Java_com_newendian_retichat_bridge_RetichatBridge_nativeRfedOnNodeHeard(",
+            "json_callback(&env, &callback)", "rfed_app::on_node_heard(heard);"))
+        // Kept until the backup settings change, or it is home now: Settings drops it, and home is asked again.
+        val store = File("src/main/kotlin/com/newendian/retichat/ui/settings/SettingsStore.kt").readText()
+        assertTrue(ordered(store, "if (plan.backup || UserPreferences.getRfedBackupAuto(app).equals(stored.rfedNodeHash, ignoreCase = true)) {",
+            "UserPreferences.setRfedBackupAuto(app, \"\")"))
+    }
 
+    @Test
+    fun aNodeThatAnswersNoBackupIsGivenUpAndNotTakenAgainInThisRun() {
         // §7.3: "kept until the user changes it, or it answers no_backup": the
-        // user's choice and the automatic one are both cleared, the user told,
-        // and the node given up.
+        // user's choice (automatic off) and the node named are both cleared,
+        // the user told, and the node given up.
         val refused = member(backup, "private suspend fun refusedBackup(")
         assertTrue(ordered(
             refused,
-            "choice.refused(node)",
-            "if (UserPreferences.getRfedBackupNodeIdentityHash(app) == node) {",
+            "refused.add(node)",
+            "if (!UserPreferences.isRfedBackupAutomatic(app) && UserPreferences.getRfedBackupNodeIdentityHash(app) == node) {",
             "UserPreferences.setRfedBackupNodeIdentityHash(app, \"\")",
             "Toast.makeText(",
             "if (UserPreferences.getRfedBackupAuto(app) == node) UserPreferences.setRfedBackupAuto(app, \"\")",
@@ -125,30 +147,6 @@ class RfedBackupTest {
         // It answers no_backup to a silent hello: in step, and on the way back.
         assertTrue(member(backup, "private suspend fun inStepOnce(").contains("if (said.reason == \"no_backup\") refusedBackup(app, backup)"))
         assertTrue(member(backup, "private suspend fun back(").contains("if (said.reason == \"no_backup\") refusedBackup(app, backup)"))
-    }
-
-    @Test
-    fun theAutomaticChoiceIsMadeWhenABackupIsFirstWantedAndKept() {
-        val want = member(backup, "private fun wantBackup(")
-        assertTrue(
-            "a kept choice, the user's or the automatic one, is used as it is; only with none is one made",
-            ordered(want, "backup(app)?.let { return it }", "val pick = choice.choose(home(app)) ?: run {", "waitingForAnnounce = true",
-                "UserPreferences.setRfedBackupAuto(app, pick)"),
-        )
-        // With none heard yet, the first announce of a node that may be one makes it.
-        val heard = member(backup, "private fun onNodeHeard(")
-        assertTrue(ordered(heard, "choice.heard(node, hops, backup = o.optBoolean(\"backup\"), usable = o.optBoolean(\"usable\"))",
-            "if (waitingForAnnounce && choice.qualifies(node, home)) inStep("))
-        // The nodes heard come from app-links' on_node_heard, bound like on_propagation_heard.
-        assertTrue(member(backup, "private fun listen(").contains("RfedProtocol.onNodeHeard { json -> onNodeHeard(app, json) }"))
-        assertTrue(src("service/RfedProtocol.kt").contains("RetichatBridge.nativeRfedOnNodeHeard(RfedJsonCallback { heard(it) }) == 0"))
-        assertTrue(src("bridge/RetichatBridge.kt").contains("external fun nativeRfedOnNodeHeard(callback: RfedJsonCallback): Int"))
-        val jni = File("../rust/retichat-jni/src/rfed.rs").readText()
-        assertTrue(ordered(jni, "fn Java_com_newendian_retichat_bridge_RetichatBridge_nativeRfedOnNodeHeard(",
-            "json_callback(&env, &callback)", "rfed_app::on_node_heard(heard);"))
-        // The user's choice in Settings replaces the automatic one, and emptied again a new one is made.
-        val store = File("src/main/kotlin/com/newendian/retichat/ui/settings/SettingsStore.kt").readText()
-        assertTrue(ordered(store, "UserPreferences.setRfedBackupNodeIdentityHash(app, draft.backupNodeHash)", "UserPreferences.setRfedBackupAuto(app, \"\")"))
     }
 
     // ── In step ──
@@ -188,7 +186,7 @@ class RfedBackupTest {
         val once = member(backup, "private suspend fun inStepOnce(")
         assertTrue(
             "not while activated (the backup is the node in use then); only when due; the hello, then the link closed",
-            ordered(once, "activated(app)) return", "val backup = wantBackup(app) ?: return", "val lists = listsOf(ownLists(app))",
+            ordered(once, "activated(app)) return", "val backup = backup(app) ?: return", "val lists = listsOf(ownLists(app))",
                 "if (!BackupRules.inStepDue(backup, lists, UserPreferences.getRfedBackupBrought(app), System.currentTimeMillis())) return",
                 "RfedHello.say(app, backup)", "RfedLink.close(backup)"),
         )
@@ -259,7 +257,7 @@ class RfedBackupTest {
         assertEquals(BackupRules.Hello(true, null), BackupRules.helloOf(b, b, activated = true, homeBack = false, givingUp = null, over = false, overSince = null, woken = false))
         val over = member(backup, "private suspend fun over(")
         assertTrue(ordered(over,
-            "val backup = wantBackup(app) ?: run {",
+            "val backup = backup(app) ?: run {",
             "val since = BackupRules.since(System.currentTimeMillis(), UserPreferences.getRfedHomeHeardAt(app))",
             "over = Over(backup, since)",
             "RfedHello.say(app, backup)",

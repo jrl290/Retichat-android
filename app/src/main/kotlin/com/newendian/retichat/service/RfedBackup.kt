@@ -29,13 +29,17 @@ import java.util.concurrent.atomic.AtomicBoolean
  * APPS-NEW-PROTOCOL-PLAN.md): each step follows an event, none a timer, and a
  * step that fails waits for the next event (DESIGN_PRINCIPLES §1, §3).
  *
- * - The backup node: the user's choice in Settings, else the automatic one;
- *   never home; none while backup is off ([BackupRules.backupOf]). The
- *   automatic choice is made when a backup is first wanted, among the
- *   version-3 nodes heard in this run whose announce says backup, other than
- *   home: the fewest hops, then the first heard ([BackupChoice]). With none
- *   heard yet, the first such announce makes it. It is kept until the user
- *   changes it or the node answers `no_backup`.
+ * - The backup node: with "Automatic backup node" on (the default), the node
+ *   home names; with it off, the user's choice in Settings; never home; none
+ *   while backup is off ([BackupRules.backupOf]). James, 2026-11-25: "Have
+ *   the phone query the RFed node for a backup node. It gets set on the phone
+ *   automatically. User gets a setting that enables automatic backup node".
+ *   A phone drops the announces it did not ask for, so it cannot pick the
+ *   nearest node that offers backup itself. It asks home (`/backup`) after a
+ *   hello home answers, while none is named ([askHome]), and takes the node
+ *   once Reticulum holds its announce, a path response included ([take]).
+ *   The node named is kept until the backup settings change, it is home,
+ *   or it answers `no_backup`.
  * - In step ([inStep]): after the run that follows a hello at home, and after
  *   any change to the device's own registrations, when the lists differ from
  *   what was last brought to the backup or that hello is a day old: a silent
@@ -69,17 +73,22 @@ object RfedBackup {
 
     /**
      * What Settings shows (plan §7, "Settings"): the backup node while it is
-     * the node in use, and the automatic choice, once made.
+     * the node in use, and the node home named, once taken.
      */
     data class State(val inUse: String? = null, val automatic: String? = null)
 
     private val _state = MutableStateFlow(State())
     val state: StateFlow<State> = _state.asStateFlow()
 
-    private val choice = BackupChoice()
+    /** The link address (hex) home named, while its announce is awaited ([take]); null otherwise. */
+    private val named = java.util.concurrent.atomic.AtomicReference<String?>(null)
 
-    /** A backup is wanted and none is known: the first announce of a node that may be one makes the choice. */
-    @Volatile private var waitingForAnnounce = false
+    /** One `/backup` request at a time ([askHome]). */
+    private val asking = AtomicBoolean(false)
+
+    /** The nodes that answered `no_backup` in this run: not taken again in it, whoever names them. */
+    private val refused: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
     @Volatile private var listening = false
 
     /** Home answered a hello while the backup is activated: home is the node in use again, and [back] is under way or due. */
@@ -228,7 +237,8 @@ object RfedBackup {
      * causes leaves that attempt to the wake ([wakeComing]), which links
      * home, or the node it names, first. Over a slow route home is not linked
      * just to be pushed to (RfedLink.holdsNoLink): the next wake links.
-     * Listens, once a process, for the nodes heard, for the automatic choice.
+     * Listens, once a process, for the nodes' announces: home's, while the
+     * backup serves, and that of the node home names.
      */
     fun atStart(app: RetichatApp) {
         listen(app)
@@ -359,7 +369,7 @@ object RfedBackup {
      */
     private suspend fun over(app: RetichatApp, why: String) {
         if (!UserPreferences.isRfedBackupOn(app) || activated(app)) return
-        val backup = wantBackup(app) ?: run {
+        val backup = backup(app) ?: run {
             Log.i(TAG, "home ${home(app).take(8)} cannot be linked ($why), and no backup node is known")
             return
         }
@@ -401,6 +411,7 @@ object RfedBackup {
         if (node == home(app)) {
             // A refused hello is an answer too: home is up (plan §7, "Over").
             if (reason != "no answer") heard(app, node)
+            if (ok) askHome(app, node)
             if (ok && activated(app)) {
                 wokenBy = null
                 if (!homeBack) {
@@ -492,13 +503,14 @@ object RfedBackup {
      * refused hello's link has closed (RfedHello.say).
      */
     private suspend fun refusedBackup(app: RetichatApp, node: String) {
-        choice.refused(node)
+        refused.add(node)
         val wasActive = activated(app)
         Log.i(TAG, "the backup ${node.take(8)} answered no_backup: it is given up")
-        if (UserPreferences.getRfedBackupNodeIdentityHash(app) == node) {
+        if (!UserPreferences.isRfedBackupAutomatic(app) && UserPreferences.getRfedBackupNodeIdentityHash(app) == node) {
             UserPreferences.setRfedBackupNodeIdentityHash(app, "")
             Handler(Looper.getMainLooper()).post {
-                Toast.makeText(app, "Your backup RFed node takes no backups, so Retichat now chooses one", Toast.LENGTH_LONG).show()
+                Toast.makeText(app, "Your backup RFed node takes no backups: choose another, or switch on Automatic backup node",
+                    Toast.LENGTH_LONG).show()
             }
         }
         if (UserPreferences.getRfedBackupAuto(app) == node) UserPreferences.setRfedBackupAuto(app, "")
@@ -561,7 +573,7 @@ object RfedBackup {
      */
     private suspend fun inStepOnce(app: RetichatApp, why: String) {
         if (!StackRuntime.isReady || !UserPreferences.isRfedBackupOn(app) || activated(app)) return
-        val backup = wantBackup(app) ?: return
+        val backup = backup(app) ?: return
         val lists = listsOf(ownLists(app))
         if (!BackupRules.inStepDue(backup, lists, UserPreferences.getRfedBackupBrought(app), System.currentTimeMillis())) return
         Log.i(TAG, "in step ($why): a silent hello at the backup ${backup.take(8)}, then the differences")
@@ -607,24 +619,71 @@ object RfedBackup {
         UserPreferences.setRfedBackupBrought(context, BackupRules.Brought(node, System.currentTimeMillis(), lists))
     }
 
+    // ── The node home names (James, 2026-11-25) ──
+
     /**
-     * The backup, when one is wanted: the user's choice, else the automatic
-     * one, made now from the nodes heard in this run when none is kept; with
-     * none heard yet, the first such announce makes it ([onNodeHeard]).
+     * Ask [homeHex] which node to use as the backup (`/backup`), when backup
+     * and "Automatic backup node" are on and no node is named: after each
+     * hello home answers ([onHello]) and after Settings change ([applied]).
+     * One request at a time; one that fails waits for the next hello. The
+     * answer names a link address: the node is taken once Reticulum holds its
+     * announce ([take]), at once or with the path response asked for.
      */
-    private fun wantBackup(app: RetichatApp): String? {
-        if (!UserPreferences.isRfedBackupOn(app)) return null
-        backup(app)?.let { return it }
-        val pick = choice.choose(home(app)) ?: run {
-            if (!waitingForAnnounce) Log.i(TAG, "a backup node is wanted and none is heard yet: the first announce of one makes the choice")
-            waitingForAnnounce = true
-            return null
+    private fun askHome(app: RetichatApp, homeHex: String) {
+        if (!UserPreferences.isRfedBackupOn(app) || !UserPreferences.isRfedBackupAutomatic(app)) return
+        if (UserPreferences.getRfedBackupAuto(app).isNotEmpty()) return
+        if (!asking.compareAndSet(false, true)) return
+        scope.launch {
+            try {
+                val home = RfedLink.normal(homeHex)
+                val data = RfedProtocol.request(mapOf("path" to "/backup")) ?: return@launch
+                val answer = RfedProtocol.read("/backup", RfedLink.request(app, home, "/backup", data))
+                if (!answer.optBoolean("ok")) {
+                    Log.w(TAG, "home ${home.take(8)} named no backup node: ${answer.optString("reason", "unreadable")}; asked again at its next hello")
+                    return@launch
+                }
+                val link = if (answer.isNull("link")) null else answer.optString("link").lowercase()
+                if (link == null || link == RfedLink.destHash(home)?.let(RfedProtocol::hex)) {
+                    Log.i(TAG, "home ${home.take(8)} knows no node to name as the backup; asked again at its next hello")
+                    return@launch
+                }
+                named.set(link)
+                val held = RfedProtocol.backupNamed(link)
+                if (held != null) take(app, held)
+                else Log.i(TAG, "home ${home.take(8)} named the backup node at ${link.take(8)}: its announce is asked for")
+            } finally {
+                asking.set(false)
+            }
         }
-        waitingForAnnounce = false
-        UserPreferences.setRfedBackupAuto(app, pick)
-        Log.i(TAG, "the backup node chosen: ${pick.take(8)}, ${choice.hops(pick)?.let { "$it hop(s)" } ?: "no path held"}")
+    }
+
+    /**
+     * What Reticulum holds of the node home named, its announce or path
+     * response ({"node", "link", "name", "version", "backup", "usable",
+     * "hops"}): taken as the backup when it is of this standard, takes
+     * backups, is not home and did not answer `no_backup` in this run. Then
+     * it is brought in step.
+     */
+    private fun take(app: RetichatApp, heard: JSONObject) {
+        val link = heard.optString("link").lowercase()
+        if (link.isEmpty() || !named.compareAndSet(link, null)) return
+        val node = heard.optString("node").lowercase().takeIf { it.length == 32 } ?: return
+        val why = when {
+            !heard.optBoolean("usable") -> "it is not of this standard (version ${heard.opt("version")})"
+            !heard.optBoolean("backup") -> "its announce says it takes no backups"
+            node == home(app) -> "it is home"
+            node in refused -> "it answered no_backup in this run"
+            else -> null
+        }
+        if (why != null) {
+            Log.w(TAG, "the node home named, ${node.take(8)}, is not taken: $why")
+            return
+        }
+        UserPreferences.setRfedBackupAuto(app, node)
+        val hops = if (heard.isNull("hops")) "no path held" else "${heard.optInt("hops")} hop(s)"
+        Log.i(TAG, "the backup node home named: ${node.take(8)} (${heard.optString("name")}), $hops")
         publishState(app)
-        return pick
+        inStep(app, "home named the backup node")
     }
 
     /** Each node's rfed.link announce heard (app-links rfed_app::on_node_heard), once a process. */
@@ -638,18 +697,17 @@ object RfedBackup {
     }
 
     /**
-     * A node's announce: kept for the automatic choice; home's, while the
-     * backup is activated, links home again (plan §7: "each time it hears the
-     * home node's announce"), and its hello's answer brings the device back.
+     * A node's announce: home's, while the backup is activated, links home
+     * again (plan §7: "each time it hears the home node's announce"), and its
+     * hello's answer brings the device back; that of the node home named
+     * (its path response) is taken ([take]).
      */
     private fun onNodeHeard(app: RetichatApp, json: String) {
         val o = runCatching { JSONObject(json) }.getOrNull() ?: return
         val node = o.optString("node").lowercase().takeIf { it.length == 32 } ?: return
-        val hops = if (!o.has("hops") || o.isNull("hops")) null else o.optInt("hops")
-        choice.heard(node, hops, backup = o.optBoolean("backup"), usable = o.optBoolean("usable"))
         val home = home(app)
         if (node == home && activated(app) && StackRuntime.isReady) scope.launch { RfedLink.ensure(app, home) }
-        if (waitingForAnnounce && choice.qualifies(node, home)) inStep(app, "the first node heard that may be the backup")
+        if (named.get() == o.optString("link").lowercase()) take(app, o)
     }
 
     // ── Giving up a node (plan §7, "Giving up a node") ──
@@ -705,9 +763,12 @@ object RfedBackup {
      * Settings' Apply changed home or the backup ([before]: as they were),
      * after the restart there is one: a home given up and a backup given up
      * are each linked with their hello as it was, what waits pulled, then
-     * `/forget`; the backup now chosen is brought in step.
+     * `/forget`; the backup now chosen is brought in step, and with
+     * "Automatic backup node" on home is asked for one ([askHome]): Settings
+     * dropped the node named when the backup settings changed, or it is home.
      */
     suspend fun applied(app: RetichatApp, before: Snapshot) {
+        named.set(null)
         val home = home(app)
         val backup = backup(app)
         val gone = before.backup?.takeIf { it != backup && it != home }
@@ -724,6 +785,7 @@ object RfedBackup {
                 why = if (!UserPreferences.isRfedBackupOn(app)) "backup switched off" else "another backup node chosen")
         }
         inStep(app, "Settings changed")
+        askHome(app, home)
     }
 
     // ── The stack ──
@@ -733,6 +795,7 @@ object RfedBackup {
         homeBack = false
         over = null
         wokenBy = null
+        named.set(null)
         // A fetch owed by this stack's hello: the next stack's hello lists LXMF again.
         RfedPropagationCarrier.dropOwedFetch()
     }
@@ -792,11 +855,15 @@ internal object BackupRules {
     private fun hex32(text: String): String? =
         text.trim().lowercase().takeIf { it.length == 32 && it.all { c -> c in '0'..'9' || c in 'a'..'f' } }
 
-    /** The backup node: the user's choice, else the automatic one; never home; none while backup is off (§7.3). */
-    fun backupOf(on: Boolean, chosen: String, automatic: String, home: String): String? {
+    /**
+     * The backup node: with "Automatic backup node" on ([automatic]), the node
+     * home named; with it off, the user's choice; never home; none while
+     * backup is off (§7.3).
+     */
+    fun backupOf(on: Boolean, automatic: Boolean, chosen: String, named: String, home: String): String? {
         if (!on) return null
         val h = home.trim().lowercase()
-        return hex32(chosen)?.takeIf { it != h } ?: hex32(automatic)?.takeIf { it != h }
+        return hex32(if (automatic) named else chosen)?.takeIf { it != h }
     }
 
     /**
@@ -1010,49 +1077,4 @@ internal class WakeHandoff {
         if (wakes > 0) return null
         return startLeft.also { startLeft = null }
     }
-}
-
-/**
- * The nodes heard in this run, for the automatic choice of the backup (§7.3;
- * plan §7): among the version-3 nodes whose `rfed.link` announce says backup,
- * other than home, the fewest hops (a node with no path held last), then the
- * first heard. A node that answered `no_backup` is not chosen again in this
- * run. Pure, for RfedBackupTest.
- */
-internal class BackupChoice {
-    private class Heard(val order: Long, val hops: Int?, val backup: Boolean, val usable: Boolean)
-
-    private val heard = HashMap<String, Heard>()
-    private val refused = HashSet<String>()
-    private var next = 0L
-
-    /** [node]'s announce heard: [hops] null when no path is held, [usable] for version 3 (§2). */
-    @Synchronized
-    fun heard(node: String, hops: Int?, backup: Boolean, usable: Boolean) {
-        val key = node.lowercase()
-        heard[key] = Heard(heard[key]?.order ?: next++, hops, backup, usable)
-    }
-
-    /** [node] answered `no_backup` (§7.1). */
-    @Synchronized
-    fun refused(node: String) {
-        refused.add(node.lowercase())
-    }
-
-    /** Whether [node] may be the backup of a device whose home is [home]. */
-    @Synchronized
-    fun qualifies(node: String, home: String): Boolean {
-        val key = node.lowercase()
-        val h = heard[key] ?: return false
-        return h.usable && h.backup && key != home.lowercase() && key !in refused
-    }
-
-    /** The nearest node that qualifies, or null when none does. */
-    @Synchronized
-    fun choose(home: String): String? =
-        heard.keys.filter { qualifies(it, home) }
-            .minWithOrNull(compareBy<String>({ heard.getValue(it).hops ?: Int.MAX_VALUE }, { heard.getValue(it).order }))
-
-    @Synchronized
-    fun hops(node: String): Int? = heard[node.lowercase()]?.hops
 }
