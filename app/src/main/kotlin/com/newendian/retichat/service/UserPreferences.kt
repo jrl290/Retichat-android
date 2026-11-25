@@ -231,6 +231,14 @@ object UserPreferences {
         prefs(context).edit().putInt("rfed_old_token_removal_sends", sends).apply()
     }
 
+    /**
+     * The old-form removal is done with (RFed §11.4): proved by the bridge, or
+     * sent at two starts with no proof, after which the token goes in the new
+     * form anyway (James, 2026-11-24: "Yes, register anyway").
+     */
+    fun isRfedOldTokenRemovalDone(context: Context): Boolean =
+        isRfedOldTokenRemoved(context) || getRfedOldTokenRemovalSends(context) >= 2
+
     /** The old-version node was told once to forget this device (RFed §11.4). */
     fun isRfedOldNodeTold(context: Context): Boolean = prefs(context).getBoolean("rfed_old_node_told", false)
     fun setRfedOldNodeTold(context: Context, told: Boolean) {

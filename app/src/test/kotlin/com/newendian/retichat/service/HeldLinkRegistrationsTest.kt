@@ -62,22 +62,31 @@ class HeldLinkRegistrationsTest {
     }
 
     @Test
-    fun theTokenGoesToTheBridgeOnceARunAndOnlyAfterItsOldFormRemovalIsProved() {
+    fun theTokenGoesToTheBridgeOnceARunAfterItsOldFormRemovalIsDoneWith() {
         // §6.4: /register [token, env] at the bridge's rfed.push, on a link identified with
         // the alias. §11.4: today's removal first, with Reticulum's proof asked for; the new
         // form waits for that proof, and an unproved removal goes once more at the next start,
         // never twice in one run and never a third time (James, 2026-11-24: "Yes, at next start").
+        // Not proved at the second start either, the token goes in the new form all the same
+        // (James, 2026-11-24: "Yes, register anyway").
         val registrar = src("FcmTokenRegistrar.kt")
         val body = between(registrar, "suspend fun registerIfNeeded(", "    private fun takeAskedAgain(")
         assertTrue(
             "once a run; one asked for while a step is under way goes after it",
-            ordered(body, "registered == key -> false", "inFlight -> { askedAgain = subscriberHash; false }", "!removed && removalSentThisRun -> false"),
+            ordered(
+                body, "val done = UserPreferences.isRfedOldTokenRemovalDone(context)", "registered == key -> false",
+                "inFlight -> { askedAgain = subscriberHash; false }", "!done && removalSentThisRun -> false",
+            ),
         )
         assertTrue(ordered(
             body,
-            "if (UserPreferences.getRfedOldTokenRemovalSends(context) >= 2) {",
+            "if (!done) {",
             "RfedProtocol.oldTokenRemoval(bridge, apple = false, device = subscriberHash) { proved ->",
             "UserPreferences.setRfedOldTokenRemoved(context, true)",
+            "scope.launch { registerIfNeeded(context, subscriberHash) }",
+            "} else if (UserPreferences.getRfedOldTokenRemovalSends(context) < 2) {",
+            "takeAskedAgain(context)",
+            "} else {",
             "scope.launch { registerIfNeeded(context, subscriberHash) }",
             "removalSentThisRun = true",
             "return",
@@ -85,6 +94,14 @@ class HeldLinkRegistrationsTest {
             "registered = key",
             "RfedNotifyRegistrar.tokenRegistered(context, bridge)",
         ))
+        assertTrue(
+            "done with: proved, or sent at two starts with no proof",
+            src("UserPreferences.kt").contains("isRfedOldTokenRemoved(context) || getRfedOldTokenRemovalSends(context) >= 2"),
+        )
+        assertTrue(
+            "the relay through the bridge follows the same rule",
+            between(src("RfedNotifyRegistrar.kt"), "private fun wantedBridge(", "\n    }").contains("UserPreferences.isRfedOldTokenRemovalDone(context)"),
+        )
         // Nothing went (no path to the bridge yet): it goes on the bridge's path event, not on a timer.
         assertTrue(between(registrar, "private fun waitForBridge(", "    /**").contains("ConnectionStateManager.setEssentialDestinationReadyHandler(bridge) {"))
         assertFalse(body.contains("delay("))

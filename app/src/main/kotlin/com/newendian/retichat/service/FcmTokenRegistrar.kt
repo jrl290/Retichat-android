@@ -69,7 +69,7 @@ object FcmTokenRegistrar {
         val tokenTag = MessageDigest.getInstance("SHA-256").digest(token.toByteArray())
             .copyOfRange(0, 4).joinToString("") { "%02x".format(it) }
         val key = "$tokenTag/${bridge.toHex().take(8)}"
-        val removed = UserPreferences.isRfedOldTokenRemoved(context)
+        val done = UserPreferences.isRfedOldTokenRemovalDone(context)
         val go = synchronized(lock) {
             when {
                 registered == key -> false
@@ -77,17 +77,16 @@ object FcmTokenRegistrar {
                 // §11.4: the removal goes at a start, and once more at the next
                 // start when it was not proved; never again and never twice in
                 // one run (item 23: "the one re-send decided for that send").
-                !removed && removalSentThisRun -> false
+                // Not proved at the second start either, the token goes in the
+                // new form all the same (James, 2026-11-24: "Yes, register
+                // anyway"): a phone that could not reach the bridge at both
+                // starts would otherwise get no pushes.
+                !done && removalSentThisRun -> false
                 else -> { inFlight = true; true }
             }
         }
         if (!go) return
-        if (!removed) {
-            if (UserPreferences.getRfedOldTokenRemovalSends(context) >= 2) {
-                synchronized(lock) { inFlight = false }
-                Log.w(TAG, "the token's old-form removal went at two starts and was not proved: it is not sent again, and the token is not registered in the new form")
-                return
-            }
+        if (!done) {
             // §11.4: today's removal first, proved by the bridge.
             val went = RfedProtocol.oldTokenRemoval(bridge, apple = false, device = subscriberHash) { proved ->
                 synchronized(lock) { inFlight = false }
@@ -95,10 +94,12 @@ object FcmTokenRegistrar {
                     UserPreferences.setRfedOldTokenRemoved(context, true)
                     Log.i(TAG, "the bridge proved the token's old-form removal: registering it in the new form")
                     scope.launch { registerIfNeeded(context, subscriberHash) }
-                } else {
-                    val again = UserPreferences.getRfedOldTokenRemovalSends(context) < 2
-                    Log.w(TAG, "the token's old-form removal was not proved: ${if (again) "it goes once more at the next start" else "it is not sent again"}, and the new form waits for its proof")
+                } else if (UserPreferences.getRfedOldTokenRemovalSends(context) < 2) {
+                    Log.w(TAG, "the token's old-form removal was not proved: it goes once more at the next start, and the new form waits for its proof")
                     takeAskedAgain(context)
+                } else {
+                    Log.w(TAG, "the token's old-form removal was not proved at its second start either: it is not sent again, and the token goes in the new form all the same")
+                    scope.launch { registerIfNeeded(context, subscriberHash) }
                 }
             }
             if (went) {
@@ -112,6 +113,9 @@ object FcmTokenRegistrar {
                 waitForBridge(context, bridge, subscriberHash)
             }
             return
+        }
+        if (!UserPreferences.isRfedOldTokenRemoved(context)) {
+            Log.w(TAG, "the token's old-form removal went at two starts with no proof: the token goes in the new form all the same")
         }
         val went = RfedProtocol.bridgeToken(bridge, alias, token, null) { reply ->
             synchronized(lock) { inFlight = false }
