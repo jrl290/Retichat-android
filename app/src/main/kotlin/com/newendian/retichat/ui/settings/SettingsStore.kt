@@ -76,11 +76,9 @@ class AppSettingsStore(private val app: RetichatApp) : SettingsStore {
             UserPreferences.setRfedBackupAutomatic(app, draft.backupAutomatic)
             UserPreferences.setRfedBackupNodeIdentityHash(app, draft.backupNodeHash)
         }
-        // The node home named is kept until the backup settings change, or
-        // it is home now: then home is asked again (RfedBackup.applied).
-        if (plan.backup || UserPreferences.getRfedBackupAuto(app).equals(stored.rfedNodeHash, ignoreCase = true)) {
-            UserPreferences.setRfedBackupAuto(app, "")
-        }
+        // RFed.md §7.3: the node home named is kept until the user changes
+        // home or the backup: then home is asked again (RfedBackup.applied).
+        if (plan.rfedNode || plan.backup) UserPreferences.setRfedBackupAuto(app, "")
         if (plan.lxmfPropOverride) UserPreferences.setRfedLxmfPropOverride(app, draft.lxmfPropOverride)
         if (plan.defaultTcp) UserPreferences.setDefaultTcpEnabled(app, draft.defaultTcp)
         if (plan.localNetwork) UserPreferences.setAutoInterfaceEnabled(app, draft.localNetwork)

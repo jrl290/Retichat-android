@@ -136,8 +136,7 @@ class SettingsApplyTest {
         assertInOrder(store, "if (plan.backup) {", "UserPreferences.setRfedBackupOn(app, draft.backupOn)",
             "UserPreferences.setRfedBackupAutomatic(app, draft.backupAutomatic)",
             "UserPreferences.setRfedBackupNodeIdentityHash(app, draft.backupNodeHash)",
-            "if (plan.backup || UserPreferences.getRfedBackupAuto(app).equals(stored.rfedNodeHash, ignoreCase = true)) {",
-            "UserPreferences.setRfedBackupAuto(app, \"\")")
+            "if (plan.rfedNode || plan.backup) UserPreferences.setRfedBackupAuto(app, \"\")")
         // Under the node: the line while the backup is in use, the switch,
         // "Automatic backup node" with the node named, else the field.
         assertInOrder(

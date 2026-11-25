@@ -90,8 +90,9 @@ class RfedBackupTest {
             "if (held != null) take(app, held)",
             "asking.set(false)",
         ))
-        // After each hello home answers, and after Settings change.
-        assertTrue(member(backup, "internal fun onHello(").contains("if (ok) askHome(app, node)"))
+        // RFed.md §7.3 (item 25): at the first hello home answers after a start, and after Settings change.
+        assertTrue(member(backup, "internal fun onHello(").contains("if (ok && homeAnswered.compareAndSet(false, true)) askHome(app, node)"))
+        assertTrue(member(backup, "fun onStackStopped(").contains("homeAnswered.set(false)"))
         assertTrue(ordered(member(backup, "suspend fun applied("), "named.set(null)", "askHome(app, home)"))
         // app-links' backup_named, through the JNI.
         assertTrue(src("service/RfedProtocol.kt").contains("json(RetichatBridge.nativeRfedBackupNamed(link))"))
@@ -122,10 +123,9 @@ class RfedBackupTest {
         val jni = File("../rust/retichat-jni/src/rfed.rs").readText()
         assertTrue(ordered(jni, "fn Java_com_newendian_retichat_bridge_RetichatBridge_nativeRfedOnNodeHeard(",
             "json_callback(&env, &callback)", "rfed_app::on_node_heard(heard);"))
-        // Kept until the backup settings change, or it is home now: Settings drops it, and home is asked again.
+        // Kept until the user changes home or the backup: Settings drops it, and home is asked again.
         val store = File("src/main/kotlin/com/newendian/retichat/ui/settings/SettingsStore.kt").readText()
-        assertTrue(ordered(store, "if (plan.backup || UserPreferences.getRfedBackupAuto(app).equals(stored.rfedNodeHash, ignoreCase = true)) {",
-            "UserPreferences.setRfedBackupAuto(app, \"\")"))
+        assertTrue(store.contains("if (plan.rfedNode || plan.backup) UserPreferences.setRfedBackupAuto(app, \"\")"))
     }
 
     @Test

@@ -35,11 +35,13 @@ import java.util.concurrent.atomic.AtomicBoolean
  *   the phone query the RFed node for a backup node. It gets set on the phone
  *   automatically. User gets a setting that enables automatic backup node".
  *   A phone drops the announces it did not ask for, so it cannot pick the
- *   nearest node that offers backup itself. It asks home (`/backup`) after a
- *   hello home answers, while none is named ([askHome]), and takes the node
- *   once Reticulum holds its announce, a path response included ([take]).
- *   The node named is kept until the backup settings change, it is home,
- *   or it answers `no_backup`.
+ *   nearest node that offers backup itself. With none named, it asks home
+ *   (`/backup`, RFed.md §7.2, item 25) at the first hello home answers after
+ *   a start, and after Settings change home or the backup ([askHome]), and
+ *   takes the node once Reticulum holds its announce, a path response
+ *   included ([take]). The node named is kept until the user changes home or
+ *   the backup settings, or it answers `no_backup`; after a `nil` home is
+ *   asked again at the next start.
  * - In step ([inStep]): after the run that follows a hello at home, and after
  *   any change to the device's own registrations, when the lists differ from
  *   what was last brought to the backup or that hello is a day old: a silent
@@ -85,6 +87,9 @@ object RfedBackup {
 
     /** One `/backup` request at a time ([askHome]). */
     private val asking = AtomicBoolean(false)
+
+    /** Home answered a hello since this start: only the first asks home ([askHome]). */
+    private val homeAnswered = AtomicBoolean(false)
 
     /** The nodes that answered `no_backup` in this run: not taken again in it, whoever names them. */
     private val refused: MutableSet<String> = ConcurrentHashMap.newKeySet()
@@ -411,7 +416,7 @@ object RfedBackup {
         if (node == home(app)) {
             // A refused hello is an answer too: home is up (plan §7, "Over").
             if (reason != "no answer") heard(app, node)
-            if (ok) askHome(app, node)
+            if (ok && homeAnswered.compareAndSet(false, true)) askHome(app, node)
             if (ok && activated(app)) {
                 wokenBy = null
                 if (!homeBack) {
@@ -623,11 +628,12 @@ object RfedBackup {
 
     /**
      * Ask [homeHex] which node to use as the backup (`/backup`), when backup
-     * and "Automatic backup node" are on and no node is named: after each
-     * hello home answers ([onHello]) and after Settings change ([applied]).
-     * One request at a time; one that fails waits for the next hello. The
-     * answer names a link address: the node is taken once Reticulum holds its
-     * announce ([take]), at once or with the path response asked for.
+     * and "Automatic backup node" are on and no node is named: at the first
+     * hello home answers after a start ([onHello]), and after Settings change
+     * ([applied]). One request at a time; after one that names none or fails,
+     * home is asked again at the next start. The answer names a link address:
+     * the node is taken once Reticulum holds its announce ([take]), at once
+     * or with the path response asked for.
      */
     private fun askHome(app: RetichatApp, homeHex: String) {
         if (!UserPreferences.isRfedBackupOn(app) || !UserPreferences.isRfedBackupAutomatic(app)) return
@@ -639,12 +645,12 @@ object RfedBackup {
                 val data = RfedProtocol.request(mapOf("path" to "/backup")) ?: return@launch
                 val answer = RfedProtocol.read("/backup", RfedLink.request(app, home, "/backup", data))
                 if (!answer.optBoolean("ok")) {
-                    Log.w(TAG, "home ${home.take(8)} named no backup node: ${answer.optString("reason", "unreadable")}; asked again at its next hello")
+                    Log.w(TAG, "home ${home.take(8)} named no backup node: ${answer.optString("reason", "unreadable")}; asked again at the next start")
                     return@launch
                 }
                 val link = if (answer.isNull("link")) null else answer.optString("link").lowercase()
                 if (link == null || link == RfedLink.destHash(home)?.let(RfedProtocol::hex)) {
-                    Log.i(TAG, "home ${home.take(8)} knows no node to name as the backup; asked again at its next hello")
+                    Log.i(TAG, "home ${home.take(8)} knows no node to name as the backup; asked again at the next start")
                     return@launch
                 }
                 named.set(link)
@@ -765,7 +771,7 @@ object RfedBackup {
      * are each linked with their hello as it was, what waits pulled, then
      * `/forget`; the backup now chosen is brought in step, and with
      * "Automatic backup node" on home is asked for one ([askHome]): Settings
-     * dropped the node named when the backup settings changed, or it is home.
+     * dropped the node named when home or the backup settings changed.
      */
     suspend fun applied(app: RetichatApp, before: Snapshot) {
         named.set(null)
@@ -793,6 +799,7 @@ object RfedBackup {
     /** The stack stopped: what this run was doing ends with it; what is kept stays. */
     fun onStackStopped() {
         homeBack = false
+        homeAnswered.set(false)
         over = null
         wokenBy = null
         named.set(null)
