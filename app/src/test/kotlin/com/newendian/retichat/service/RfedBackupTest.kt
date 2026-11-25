@@ -332,8 +332,8 @@ class RfedBackupTest {
         assertTrue(ordered(member(backup, "fun atStart("), "homeTries.incrementAndGet()", "scope.launch { linkHome(app, \"at this start\", stops) }"))
         val stack = member(src("service/StackRuntime.kt"), "private suspend fun bootstrap(")
         assertTrue(ordered(stack, "RfedBackup.atStart(app)", "app.rfedChannelClient.scheduleResubscribeOnRfedChannelActive("))
-        assertTrue(ordered(member(backup, "suspend fun collect("), "homeTurn.withLock {", "RfedHello.say(app, backup)",
-            "homeTries.incrementAndGet()", "linkHome(app, why, StackRuntime.stops)"))
+        assertTrue(ordered(member(backup, "suspend fun collect("), "RfedHello.say(app, backup)",
+            "if (!startCounted) homeTries.incrementAndGet()", "linkHome(app, why, StackRuntime.stops)"))
         // One attempt at a time; home's attempt ends before the backup is linked,
         // and a later attempt waiting its turn decides instead.
         val linkHome = member(backup, "private suspend fun linkHome(")
@@ -499,7 +499,7 @@ class RfedBackupTest {
         assertEquals("on the way back, the silent hello", BackupRules.Hello.SILENT,
             BackupRules.helloOf(b, b, activated = true, homeBack = true, givingUp = null, over = false, overSince = null, woken = true))
         val collect = member(backup, "suspend fun collect(")
-        assertTrue(ordered(collect, "if (named != null && named == backup) {", "homeTurn.withLock {", "synchronized(overLock) { wokenBy = backup }", "if (!activated(app)) RfedLink.close(backup)",
+        assertTrue(ordered(collect, "if (named != null && named == backup) {", "synchronized(overLock) { wokenBy = backup }", "if (!activated(app)) RfedLink.close(backup)",
             "RfedHello.say(app, backup)", "wokenBy = null", "RfedHello.say(app, home(app))", "return",
             "linkHome(app, why, StackRuntime.stops)"))
         // The wakes acted on are those that name home or the backup (§6.3).
@@ -513,6 +513,65 @@ class RfedBackupTest {
             "named == null ->", "RfedCollect.request(app, \"a wake for message \$message\", node = named)"))
         assertTrue(src("service/RfedCollect.kt").contains("RfedBackup.collect(app, named.getAndSet(null), why)"))
         assertTrue(src("service/RfedNotifyRegistrar.kt").contains("val home = RfedBackup.wakeNodes(app)"))
+    }
+
+    @Test
+    fun aWakeNamingTheBackupCollectsThereFirstAndAStartItCausedWaitsForIt() {
+        // The M5's emulator, 2026-11-25: the app stopped with the backup
+        // activated and home down; the backup woke it through the bridge. The
+        // start the wake caused made its home attempt first, the wake's
+        // collection at the backup waited its turn behind it, and the worker's
+        // 25 s ran out before it collected. RFed.md §7.3: "app, started or
+        // woken: link to home, or to the node the wake names".
+        val handoff = WakeHandoff()
+        assertTrue("no wake: a start links home itself", handoff.start(1L))
+        handoff.wakeComing()
+        assertFalse("a wake coming: the start leaves its home attempt to it", handoff.start(2L))
+        assertTrue("the wake's collection takes it over", handoff.collecting())
+        assertFalse("once", handoff.collecting())
+        assertNull("taken: nothing is handed back", handoff.wakeGone())
+        // A wake that collects nothing (it names another node, or its budget
+        // ran out first) hands the attempt back when it is done.
+        handoff.wakeComing()
+        assertFalse(handoff.start(3L))
+        assertEquals(3L, handoff.wakeGone())
+        assertNull(handoff.wakeGone())
+        // With no start left to it, a wake takes nothing and hands back nothing.
+        handoff.wakeComing()
+        assertFalse(handoff.collecting())
+        assertNull(handoff.wakeGone())
+        // Two wakes at once: handed back when the last is done.
+        handoff.wakeComing()
+        handoff.wakeComing()
+        assertFalse(handoff.start(4L))
+        assertNull(handoff.wakeGone())
+        assertEquals(4L, handoff.wakeGone())
+
+        // The worker tells it before it acquires the stack, and when it is done.
+        val worker = src("service/WakeWorker.kt").substringAfter("override suspend fun doWork(): Result {")
+        assertTrue(ordered(worker, "RfedBackup.wakeComing()", "acquire = { StackRuntime.acquire(applicationContext) },",
+            "RfedBackup.collect(app, named, \"wake \$id\")", "} finally {", "RfedBackup.wakeGone(app)", "Log.i(TAG, \"wake \$id: end\")"))
+        // A start the wake caused counts home first (nothing links the backup
+        // before the wake is opened) but makes no home attempt of its own.
+        assertTrue(ordered(member(backup, "fun atStart("), "homeTries.incrementAndGet()", "if (!handoff.start(stops)) {", "return",
+            "scope.launch { linkHome(app, \"at this start\", stops) }"))
+        // A wake naming the backup: collected there at once and first, waiting
+        // behind no home attempt; home linked again after that collection.
+        val collect = member(backup, "suspend fun collect(")
+        assertTrue(ordered(collect,
+            "val startCounted = handoff.collecting()",
+            "if (named != null && named == backup) {",
+            "if (startCounted) {", "homeTries.decrementAndGet()",
+            "RfedHello.say(app, backup)",
+            "scope.launch { RfedHello.say(app, home(app)) }",
+            "return",
+            "if (!startCounted) homeTries.incrementAndGet()",
+            "linkHome(app, why, StackRuntime.stops)",
+        ))
+        assertFalse("the wake's collection waits behind no home attempt", collect.substringBefore("linkHome(app, why").contains("homeTurn"))
+        // A start no collection took makes its home attempt when the wake is done.
+        assertTrue(ordered(member(backup, "fun wakeGone("), "val stops = handoff.wakeGone() ?: return",
+            "scope.launch { linkHome(app, \"at this start\", stops) }"))
     }
 
     // ── Giving up a node ──

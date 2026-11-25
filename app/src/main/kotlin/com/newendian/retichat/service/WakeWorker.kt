@@ -92,6 +92,10 @@ class WakeWorker(
     override suspend fun doWork(): Result {
         val app = applicationContext as? RetichatApp ?: return Result.success()
         Log.i(TAG, "wake $id: start")
+        // A start this wake causes leaves its home attempt to the wake's
+        // collection, which goes first to the node the wake names (RFed.md
+        // §7.3): told before the stack is acquired.
+        RfedBackup.wakeComing()
         try {
             val inBudget = wake(
                 BUDGET_MS,
@@ -137,7 +141,9 @@ class WakeWorker(
             if (!inBudget) Log.w(TAG, "WakeWorker exceeded ${BUDGET_MS}ms budget")
         } finally {
             // Also when WorkManager stops the worker or the catch-up throws,
-            // so every start in the log has its end.
+            // so every start in the log has its end. A start's home attempt
+            // that no collection took goes now (RfedBackup.wakeGone).
+            RfedBackup.wakeGone(app)
             Log.i(TAG, "wake $id: end")
         }
         return Result.success()

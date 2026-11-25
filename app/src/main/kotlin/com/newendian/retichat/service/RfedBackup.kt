@@ -109,10 +109,20 @@ object RfedBackup {
      */
     private val homeTries = java.util.concurrent.atomic.AtomicInteger(0)
 
-    /** One home attempt, or one wake naming the backup, at a time, in the order asked. */
+    /** One home attempt at a time, in the order asked. */
     private val homeTurn = kotlinx.coroutines.sync.Mutex()
 
     private fun homeFirst(): Boolean = homeTries.get() > 0
+
+    /**
+     * A start that a wake causes (WakeWorker) leaves its home attempt to that
+     * wake, which links home, or the node it names, first (RFed.md §7.3: "app,
+     * started or woken: link to home, or to the node the wake names"). On the
+     * M5's emulator, 2026-11-25, the start's home attempt went first with home
+     * down, the wake's collection at the backup waited its turn behind it, and
+     * the worker's 25 s ran out before it collected.
+     */
+    private val handoff = WakeHandoff()
 
     /** One in-step run at a time; a change during one asks for one more after it. */
     private val inStepTurns = RfedCollect.Turns()
@@ -213,10 +223,11 @@ object RfedBackup {
      * when that link cannot be made the backup takes over ([over]), or, when
      * it is activated already, is linked as the node in use. Home first:
      * home's attempt is counted here, before the start's other links (the
-     * channels', the carrier's) can go to the backup. Over a slow route home
-     * is not linked just to be pushed to (RfedLink.holdsNoLink): the next wake
-     * links. Listens, once a process, for the nodes heard, for the automatic
-     * choice.
+     * channels', the carrier's) can go to the backup. A start that a wake
+     * causes leaves that attempt to the wake ([wakeComing]), which links
+     * home, or the node it names, first. Over a slow route home is not linked
+     * just to be pushed to (RfedLink.holdsNoLink): the next wake links.
+     * Listens, once a process, for the nodes heard, for the automatic choice.
      */
     fun atStart(app: RetichatApp) {
         listen(app)
@@ -227,37 +238,63 @@ object RfedBackup {
         homeTries.incrementAndGet()
         publishState(app)
         val stops = StackRuntime.stops
+        if (!handoff.start(stops)) {
+            Log.i(TAG, "a wake started the stack: it links home, or the node it names, first")
+            return
+        }
+        scope.launch { linkHome(app, "at this start", stops) }
+    }
+
+    /** WakeWorker is about to handle a wake: a start it causes leaves its home attempt to it ([atStart]). */
+    fun wakeComing() {
+        handoff.wakeComing()
+    }
+
+    /**
+     * WakeWorker is done with its wake. A start it caused whose home attempt
+     * no collection took (the wake named a node this device does not use, or
+     * the worker's budget ran out first) makes that attempt now.
+     */
+    fun wakeGone(app: RetichatApp) {
+        val stops = handoff.wakeGone() ?: return
         scope.launch { linkHome(app, "at this start", stops) }
     }
 
     /**
      * A wake, or a collection (RfedCollect, WakeWorker): the node the wake
      * names, home or the backup ([nodeNamed]; null when it names none or did
-     * not open). One naming the backup links there with an active hello, then
-     * home again, as at each wake: home's answer brings the device back. Any
-     * other links home first, and the backup only when home cannot be linked.
-     * One at a time with the start's attempt ([homeTurn]). Returns once the
-     * runs their hellos started have ended.
+     * not open). §7.3, "app, started or woken: link to home, or to the node
+     * the wake names". One naming the backup is collected there at once and
+     * first, with an active hello, whatever home attempt is under way; home is
+     * linked again after that collection, as at each wake, and its answer
+     * brings the device back. Any other links home first, and the backup only
+     * when home cannot be linked. A start the wake caused puts no home attempt
+     * ahead of it ([atStart]). Returns once the collection has ended.
      */
     suspend fun collect(app: RetichatApp, named: String?, why: String) {
+        // The home attempt of a start this wake caused is this collection's to make.
+        val startCounted = handoff.collecting()
         val backup = backup(app)
         if (named != null && named == backup) {
-            homeTurn.withLock {
-                Log.i(TAG, "$why names the backup ${backup.take(8)}: an active hello there, then home")
-                synchronized(overLock) { wokenBy = backup }
-                // The hello that activates it goes on a link of its own, so
-                // that it is the last the backup gets (see [over]).
-                if (!activated(app)) RfedLink.close(backup)
-                try {
-                    RfedHello.say(app, backup)
-                } finally {
-                    wokenBy = null
-                }
-                RfedHello.say(app, home(app))
+            if (startCounted) {
+                homeTries.decrementAndGet()
+                publishState(app)
             }
+            Log.i(TAG, "$why names the backup ${backup.take(8)}: collected there first, with an active hello, then home linked again")
+            synchronized(overLock) { wokenBy = backup }
+            // The hello that activates it goes on a link of its own, so that
+            // it is the last the backup gets (see [over]).
+            if (!activated(app)) RfedLink.close(backup)
+            try {
+                RfedHello.say(app, backup)
+            } finally {
+                wokenBy = null
+            }
+            // Home is linked again at each wake (plan §7), after the wake's collection.
+            scope.launch { RfedHello.say(app, home(app)) }
             return
         }
-        homeTries.incrementAndGet()
+        if (!startCounted) homeTries.incrementAndGet()
         linkHome(app, why, StackRuntime.stops)
     }
 
@@ -912,6 +949,47 @@ internal object BackupRules {
     /** Whether the backup is due to be brought in step: nothing brought there yet, the lists differ, or that hello is a day old or more. */
     fun inStepDue(backup: String, lists: String, brought: Brought?, nowMs: Long): Boolean =
         brought == null || brought.node != backup || brought.lists != lists || nowMs - brought.atMs >= DAY_MS
+}
+
+/**
+ * A start that a wake causes, and that wake (RfedBackup, WakeWorker): the
+ * start leaves its home attempt to the wake, whose collection links home or
+ * the node it names first (RFed.md §7.3); a wake that collects nothing hands
+ * the attempt back when it is done. Pure, for RfedBackupTest.
+ */
+internal class WakeHandoff {
+    private var wakes = 0
+    private var startLeft: Long? = null
+
+    /** A wake is about to be handled. */
+    @Synchronized
+    fun wakeComing() {
+        wakes++
+    }
+
+    /** A start, by the stack's stop count [stops]: true when it links home itself, false when it is left to the wake coming. */
+    @Synchronized
+    fun start(stops: Long): Boolean {
+        if (wakes == 0) return true
+        startLeft = stops
+        return false
+    }
+
+    /** A wake collects: true when it takes over the home attempt of a start left to it (counted already). */
+    @Synchronized
+    fun collecting(): Boolean {
+        val left = startLeft != null
+        startLeft = null
+        return left
+    }
+
+    /** A wake is done: the start left to it that no collection took, to link home now (its stop count), or null. */
+    @Synchronized
+    fun wakeGone(): Long? {
+        if (wakes > 0) wakes--
+        if (wakes > 0) return null
+        return startLeft.also { startLeft = null }
+    }
 }
 
 /**
