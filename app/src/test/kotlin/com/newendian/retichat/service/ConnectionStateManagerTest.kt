@@ -112,7 +112,8 @@ class ConnectionStateManagerTest {
 
         assertTrue(wakeWorker.contains("RfedBackup.collect(app, named, \"wake \$id\")"))
         assertFalse(wakeWorker.contains("requireFreshTransport = true"))
-        assertTrue(hello.contains("if (pulls && first.fetchLxmf && node == RfedBackup.nodeInUse(app)) PropagationSync.runOnce(app)"))
+        assertTrue(hello.contains("if (pulls && first.fetchLxmf && node == RfedBackup.nodeInUse(app)) {"))
+        assertTrue(hello.contains("if (PropagationSync.hasOverride(app) || RfedPropagationCarrier.sync(app, node) != null) {\n                PropagationSync.runOnce(app)"))
         assertTrue(propagation.contains("RfedPropagationCarrier.sync(app, rfedNode)?.contentEquals(nodeHash) == true"))
         assertTrue(propagation.contains("RfedLink.holding(rfedNode) { requestAndFollow(context, routerHandle, identityHandle, nodeHash) }"))
     }

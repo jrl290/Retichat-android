@@ -132,6 +132,14 @@ object PropagationSync {
     }
 
     /**
+     * Whether a propagation node is set in Settings ([resolvePropagationOverride]'s
+     * first two branches): the router fetches from it on a link of its own,
+     * with no RFed carrier.
+     */
+    fun hasOverride(context: Context): Boolean =
+        UserPreferences.getRfedLxmfPropOverride(context).isNotEmpty() || UserPreferences.getLxmfPropagationHash(context).isNotEmpty()
+
+    /**
      * The RFed node's own `lxmf.propagation`: `Destination.hash(<the RFed
      * node in use>, "lxmf", "propagation")`, hex, or null when no RFed
      * identity is configured. The node in use is home, or the backup while it

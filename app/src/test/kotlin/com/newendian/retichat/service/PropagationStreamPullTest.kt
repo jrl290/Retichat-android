@@ -34,11 +34,11 @@ class PropagationStreamPullTest {
         assertTrue("the hello is set before each new link opens", ensure.contains("if (!applyHello(app, node, dest)) {"))
         assertTrue(
             "and its answer taken",
-            link.substringAfter("private fun applyHello(").substringBefore("    /**").contains("{ json -> heardHello(app, node, json) }") &&
-                link.substringAfter("private fun heardHello(").substringBefore("    /**").contains("scope.launch { helloAnswered(app, node, answer, waits) }"),
+            link.substringAfter("private fun applyHello(").substringBefore("    /**").contains("{ json -> heardHello(app, node, json, wanted) }") &&
+                link.substringAfter("private fun heardHello(").substringBefore("    /**").contains("scope.launch { helloAnswered(app, node, answer, waits, said) }"),
         )
         val answered = link.substringAfter("private suspend fun helloAnswered(").substringBefore("    /**")
-        assertTrue("an accepted hello's answer is run", ordered(answered, "hellos[node] = answer", "RfedHello.take(app, node, answer, waits.map { it.ran })"))
+        assertTrue("an accepted hello's answer is run", ordered(answered, "hellos[node] = answer", "RfedHello.take(app, node, answer, waits.map { it.ran }, said)"))
         val run = src("RfedHello.kt").substringAfter("private suspend fun run(")
         assertTrue(
             "the Distro's queue is pulled when the answer says it waits (not at the backup kept in step, RFed.md §7)",

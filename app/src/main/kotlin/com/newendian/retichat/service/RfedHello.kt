@@ -43,8 +43,8 @@ object RfedHello {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + logEscapedExceptions(TAG))
 
-    /** An accepted answer waiting for its run, and what waits for that run's end. */
-    private class Pending(val answer: JSONObject, val ran: MutableList<CompletableDeferred<Unit>>)
+    /** An accepted answer waiting for its run, the hello it answers (null: not known), and what waits for that run's end. */
+    private class Pending(val answer: JSONObject, val ran: MutableList<CompletableDeferred<Unit>>, val said: BackupRules.Hello?)
 
     private val lock = Any()
     private val running = mutableSetOf<String>()
@@ -52,14 +52,22 @@ object RfedHello {
 
     /**
      * Take [answer], the accepted hello of [node]: run it now, or after the
-     * run under way. [ran] are told when its run has ended; a later answer
-     * that takes a parked one's place takes its [ran] too.
+     * run under way. [said] is the hello it answers, active or silent (what
+     * the run does at the backup depends on it). [ran] are told when its run
+     * has ended; a later answer that takes a parked one's place takes its
+     * [ran] too.
      */
-    fun take(app: RetichatApp, node: String, answer: JSONObject, ran: List<CompletableDeferred<Unit>> = emptyList()) {
+    internal fun take(
+        app: RetichatApp,
+        node: String,
+        answer: JSONObject,
+        ran: List<CompletableDeferred<Unit>> = emptyList(),
+        said: BackupRules.Hello? = null,
+    ) {
         val start = synchronized(lock) {
             if (!StackRuntime.isReady || node in running) {
                 val parked = waiting[node]
-                waiting[node] = Pending(answer, (parked?.ran.orEmpty() + ran).toMutableList())
+                waiting[node] = Pending(answer, (parked?.ran.orEmpty() + ran).toMutableList(), said)
                 false
             } else {
                 running.add(node)
@@ -71,13 +79,13 @@ object RfedHello {
             return
         }
         scope.launch {
-            var next: Pending? = Pending(answer, ran.toMutableList())
+            var next: Pending? = Pending(answer, ran.toMutableList(), said)
             var finished = false
             try {
                 while (next != null) {
                     val pending = next
                     try {
-                        RfedLink.holding(node) { run(app, node, pending.answer) }
+                        RfedLink.holding(node) { run(app, node, pending.answer, pending.said) }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Throwable) {
@@ -111,13 +119,13 @@ object RfedHello {
     /** The stack is ready: the answers that waited for it run now. */
     fun onStackReady(app: RetichatApp) {
         val parked = synchronized(lock) { waiting.keys.filter { it !in running }.associateWith { waiting.remove(it)!! } }
-        parked.forEach { (node, pending) -> take(app, node, pending.answer, pending.ran) }
+        parked.forEach { (node, pending) -> take(app, node, pending.answer, pending.ran, pending.said) }
     }
 
     /** What came of a hello [say] said. */
-    sealed interface Said {
-        /** Accepted, and the run its answer started has ended. */
-        data object Ran : Said
+    internal sealed interface Said {
+        /** Accepted, and the run its answer started has ended; [said]: the hello the node took, active or silent. */
+        data class Ran(val said: BackupRules.Hello) : Said
 
         /** Refused with [reason]: an answer, so the node is up (plan §7, "Over"); its link is closed. */
         data class Refused(val reason: String) : Said
@@ -139,7 +147,7 @@ object RfedHello {
      * Decided by the link's own events: no deadline of ours
      * (DESIGN_PRINCIPLES §1).
      */
-    suspend fun say(app: RetichatApp, nodeHex: String): Said {
+    internal suspend fun say(app: RetichatApp, nodeHex: String): Said {
         val node = RfedLink.normal(nodeHex)
         val wait = RfedLink.expectHello(node) ?: return Said.Unusable
         try {
@@ -151,7 +159,8 @@ object RfedHello {
                 else -> RfedLink.ensure(app, node) != null
             }
             if (!going) return Said.Unusable
-            val answer = wait.answer.await()
+            val heard = wait.answer.await()
+            val answer = heard?.answer
             val reason = answer?.optString("reason", "unreadable")
             return when (BackupRules.outcomeOf(answered = answer != null, ok = answer?.optBoolean("ok") == true, reason = reason)) {
                 BackupRules.Outcome.NOT_MADE -> Said.NotMade
@@ -162,7 +171,7 @@ object RfedHello {
                 }
                 BackupRules.Outcome.ACCEPTED -> {
                     wait.ran.await()
-                    Said.Ran
+                    Said.Ran(heard!!.said)
                 }
             }
         } finally {
@@ -172,8 +181,15 @@ object RfedHello {
 
     // ── One run ──
 
-    private suspend fun run(app: RetichatApp, node: String, hello: JSONObject) {
-        val role = RfedBackup.roleAt(app, node)
+    private suspend fun run(app: RetichatApp, node: String, hello: JSONObject, said: BackupRules.Hello?) {
+        val role = RfedBackup.roleAt(app, node, said)
+        if (role == BackupRules.Role.SUPERSEDED) {
+            // An active hello the backup took after home answered: the way
+            // back's silent hello comes after it, on a link of its own, and
+            // pulls what waits (RfedBackup.back). Nothing is done for it.
+            Log.i(TAG, "${node.take(8)}${role.said}: an active hello taken after home answered; the silent hello follows")
+            return
+        }
         if (role == BackupRules.Role.BACK || role == BackupRules.Role.GIVING_UP) {
             pullWhatWaits(app, node, role, hello)
             return
@@ -196,8 +212,19 @@ object RfedHello {
         // 2. The relays (§6.2), the same at home and at the backup.
         ok = RfedNotifyRegistrar.atHello(app, node, first.registerRelays, first.unregisterRelays) && ok
 
-        // 3. LXMF, held for the Device Address at the node in use (§8).
-        if (pulls && first.fetchLxmf && node == RfedBackup.nodeInUse(app)) PropagationSync.runOnce(app)
+        // 3. LXMF, held for the Device Address at the node in use (§8),
+        //    fetched on its link through the router's carrier. With no
+        //    carrier there yet (LXMF's terms not heard: a backup just
+        //    activated) the fetch is owed, and the carrier's being set there,
+        //    on its lxmf.propagation announce, runs it. A propagation node set
+        //    in Settings is fetched from at once, as it needs no carrier.
+        if (pulls && first.fetchLxmf && node == RfedBackup.nodeInUse(app)) {
+            if (PropagationSync.hasOverride(app) || RfedPropagationCarrier.sync(app, node) != null) {
+                PropagationSync.runOnce(app)
+            } else {
+                RfedPropagationCarrier.oweFetch(app, node)
+            }
+        }
 
         // 4. The channels, reckoned now: the Distro's queue may have changed them.
         val now = after(app, node, role, hello) ?: return
@@ -220,11 +247,11 @@ object RfedHello {
     }
 
     /**
-     * §7.3: at the backup on the way back home, and at a node given up, what
-     * its hello lists as waiting (list 4) is pulled, for every channel this
-     * device has and its Distro. At the backup the way back then ends (its
-     * link closed, the backup silent); at a node given up `/forget` follows
-     * (§3.6). Nothing else is sent there.
+     * §7.3: at the backup on the way back home (a silent hello it took), and
+     * at a node given up, what its hello lists as waiting (list 4) is pulled,
+     * for every channel this device has and its Distro; at a node given up
+     * `/forget` follows (§3.6). Nothing else is sent there. The way back is
+     * recorded by the hello that started it (RfedBackup.back), not here.
      */
     private suspend fun pullWhatWaits(app: RetichatApp, node: String, role: BackupRules.Role, hello: JSONObject) {
         val differences = RfedProtocol.afterHello(RfedBackup.everything(app), hello)
@@ -237,11 +264,7 @@ object RfedHello {
             if (waits.pullDistros) RfedDistroClient.pull(app, node)
             for (channel in waits.pullChannels) app.rfedChannelClient.pullListed(channel, node)
         }
-        when (role) {
-            BackupRules.Role.BACK -> RfedBackup.wentBack(app, node)
-            BackupRules.Role.GIVING_UP -> RfedBackup.forget(app, node)
-            else -> Unit
-        }
+        if (role == BackupRules.Role.GIVING_UP) RfedBackup.forget(app, node)
     }
 
     private fun listedDistros(hello: JSONObject): Map<String, Boolean> {

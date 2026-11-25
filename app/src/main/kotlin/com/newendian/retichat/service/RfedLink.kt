@@ -77,15 +77,22 @@ object RfedLink {
     private val helloSet = java.util.concurrent.ConcurrentHashMap<String, BackupRules.Hello>()
 
     /**
-     * What waits on the outcome of a hello on a node's link (RfedHello.say):
-     * the node's answer, read ([answer]; null when the link could not be made
-     * or ended before the answer), the end of the run an accepted answer
-     * starts ([ran]), and the link's end ([ended]). [endsBefore] is the
-     * link's count of ends when it was registered, so an end told before it
-     * decides nothing for it.
+     * A node's answer to a hello, with the hello it answers: each hello set
+     * at app-links has its own answer callback ([applyHello]), so an answer
+     * says which hello, active or silent, the node took (RFed.md §3.2, §7.1).
      */
-    class HelloWait internal constructor(internal val endsBefore: Long) {
-        val answer = CompletableDeferred<JSONObject?>()
+    internal class Heard(val answer: JSONObject, val said: BackupRules.Hello)
+
+    /**
+     * What waits on the outcome of a hello on a node's link (RfedHello.say):
+     * the node's answer, read, with the hello it answers ([answer]; null when
+     * the link could not be made or ended before the answer), the end of the
+     * run an accepted answer starts ([ran]), and the link's end ([ended]).
+     * [endsBefore] is the link's count of ends when it was registered, so an
+     * end told before it decides nothing for it.
+     */
+    internal class HelloWait(val endsBefore: Long) {
+        val answer = CompletableDeferred<Heard?>()
         val ran = CompletableDeferred<Unit>()
         val ended = CompletableDeferred<Unit>()
     }
@@ -196,7 +203,7 @@ object RfedLink {
         val set = if (wanted.none) {
             RfedProtocol.clearHello(dest)
         } else {
-            RfedProtocol.setHello(dest, active = wanted.active, since = wanted.since) { json -> heardHello(app, node, json) }
+            RfedProtocol.setHello(dest, active = wanted.active, since = wanted.since) { json -> heardHello(app, node, json, wanted) }
         }
         if (set) helloSet[node] = wanted
         return set
@@ -216,7 +223,7 @@ object RfedLink {
     }
 
     /** Wait on the outcome of the next hello on [nodeHex]'s link (RfedHello.say); null for a bad node hash. */
-    fun expectHello(nodeHex: String): HelloWait? {
+    internal fun expectHello(nodeHex: String): HelloWait? {
         val node = normal(nodeHex)
         val dest = destHash(node) ?: return null
         val wait = HelloWait(ConnectionStateManager.appLinkEndCount(dest))
@@ -225,7 +232,7 @@ object RfedLink {
     }
 
     /** [wait] is done with. */
-    fun stopExpecting(nodeHex: String, wait: HelloWait) {
+    internal fun stopExpecting(nodeHex: String, wait: HelloWait) {
         val node = normal(nodeHex)
         synchronized(helloWaits) {
             val list = helloWaits[node] ?: return
@@ -417,21 +424,21 @@ object RfedLink {
 
     /**
      * The node's answer to a hello on its link (§3.2), on a thread of the
-     * stack's. What it means for the backup is decided first
-     * ([RfedBackup.onHello]), then what waits on it is told, then the run
-     * ([helloAnswered]).
+     * stack's, with the hello it answers ([said]). What it means for the
+     * backup is decided first ([RfedBackup.onHello]), then what waits on it is
+     * told, then the run ([helloAnswered]).
      */
-    private fun heardHello(app: RetichatApp, node: String, json: String) {
+    private fun heardHello(app: RetichatApp, node: String, json: String, said: BackupRules.Hello) {
         val answer = runCatching { JSONObject(json) }.getOrNull()
             ?: JSONObject().put("ok", false).put("reason", "unreadable")
-        RfedBackup.onHello(app, node, answer)
+        RfedBackup.onHello(app, node, answer, said)
         val waits = synchronized(helloWaits) { helloWaits[node].orEmpty().filter { !it.answer.isCompleted } }
-        waits.forEach { it.answer.complete(answer) }
-        scope.launch { helloAnswered(app, node, answer, waits) }
+        waits.forEach { it.answer.complete(Heard(answer, said)) }
+        scope.launch { helloAnswered(app, node, answer, waits, said) }
     }
 
     /** The node's answer to the hello (§3.2). One not accepted closed the link (app-links). */
-    private suspend fun helloAnswered(app: RetichatApp, node: String, answer: JSONObject, waits: List<HelloWait>) {
+    private suspend fun helloAnswered(app: RetichatApp, node: String, answer: JSONObject, waits: List<HelloWait>, said: BackupRules.Hello) {
         if (!answer.optBoolean("ok")) {
             hellos.remove(node)
             waits.forEach { it.ran.complete(Unit) }
@@ -440,7 +447,7 @@ object RfedLink {
             return
         }
         hellos[node] = answer
-        RfedHello.take(app, node, answer, waits.map { it.ran })
+        RfedHello.take(app, node, answer, waits.map { it.ran }, said)
     }
 
     /**

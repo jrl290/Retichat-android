@@ -72,7 +72,7 @@ class RfedLinkTest {
             "val wanted = RfedBackup.helloAt(app, node)",
             "if (helloSet[node] == wanted) return true",
             "RfedProtocol.clearHello(dest)",
-            "RfedProtocol.setHello(dest, active = wanted.active, since = wanted.since) { json -> heardHello(app, node, json) }",
+            "RfedProtocol.setHello(dest, active = wanted.active, since = wanted.since) { json -> heardHello(app, node, json, wanted) }",
         )))
         // app-links reports ACTIVE only once the node accepted the hello.
         assertTrue(ensure.contains("if (status != RetichatBridge.AppLinkStatus.ACTIVE) return@setAppLinkStatusHandler\n                scope.launch { onActive(app, node) }"))
@@ -167,7 +167,7 @@ class RfedLinkTest {
         assertTrue(ordered(run, listOf(
             "RfedDistroClient.pull(app, node)", "PropagationSync.runOnce(app)", "for (channel in now.pullChannels) {", "app.rfedChannelClient.pullListed(channel, node)",
         )))
-        assertTrue(hello.contains("RfedLink.holding(node) { run(app, node, pending.answer) }"))
+        assertTrue(hello.contains("RfedLink.holding(node) { run(app, node, pending.answer, pending.said) }"))
         val client = src("service/RfedChannelClient.kt")
         val listed = client.substringAfter("suspend fun pullListed(channelHex: String, nodeHex: String) {").substringBefore("    /**")
         // At the node whose hello listed it (home, the backup, a node given up: RFed.md §7.3).
@@ -202,7 +202,7 @@ class RfedLinkTest {
         assertTrue(close.contains("runs.containsKey(normal(nodeHex))"))
         val holding = link.substringAfter("suspend fun <T> holding(nodeHexes: Collection<String>").substringBefore("    suspend fun")
         assertTrue(holding.substringAfter("} finally {").contains("closeIfIdle(node, it)"))
-        assertTrue(src("service/RfedHello.kt").contains("RfedLink.holding(node) { run(app, node, pending.answer) }"))
+        assertTrue(src("service/RfedHello.kt").contains("RfedLink.holding(node) { run(app, node, pending.answer, pending.said) }"))
         val client = src("service/RfedChannelClient.kt")
         // The node serving each channel: home's are served by the backup while it is activated (RFed.md §7.3).
         assertTrue(client.contains("RfedLink.holding(channelDao.activeChannels().map { servedBy(it) }) { for (row in rows) {"))
@@ -217,7 +217,7 @@ class RfedLinkTest {
 
         // Neither the home node's link nor a channel's node's is opened just to be pushed to.
         val start = src("service/RfedBackup.kt").substringAfter("fun atStart(").substringBefore("    /**")
-        assertTrue(start.indexOf("if (RfedLink.holdsNoLink(home(app))) return") in 0 until start.indexOf("linkHome(app, \"at this start\", stops)"))
+        assertTrue(start.indexOf("if (RfedLink.holdsNoLink(home(app))) {") in 0 until start.indexOf("linkHome(app, \"at this start\", stops)"))
         assertFalse("the start's link is RfedBackup's", src("service/PropagationStream.kt").substringAfter("suspend fun start(").substringBefore("    /**").contains("RfedLink.ensure("))
         val reconfigure = client.substringAfter("private suspend fun reconfigureChannelStreams()").substringBefore("    // ──")
         assertTrue(reconfigure.indexOf("if (RfedLink.holdsNoLink(node)) continue") in 0 until reconfigure.indexOf("RfedLink.ensure(app, node)"))
@@ -240,7 +240,7 @@ class RfedLinkTest {
         val collect = src("service/RfedCollect.kt").substringAfter("private suspend fun collect(")
         assertTrue(collect.contains("RfedBackup.collect(app, named.getAndSet(null), why)"))
         val home = src("service/RfedBackup.kt").substringAfter("private suspend fun linkHome(").substringBefore("    /**")
-        assertTrue(home.contains("val outcome = when (RfedHello.say(app, home)) {"))
+        assertTrue(ordered(home, listOf("RfedHello.say(app, home)", "val outcome = when (said) {")))
         val hello = src("service/RfedHello.kt")
         val run = hello.substringAfter("private suspend fun run(").substringBefore("    /**")
         val distro = run.indexOf("RfedDistroClient.pull(app, node)")
@@ -253,7 +253,7 @@ class RfedLinkTest {
             "it ends with the run, or when the link could not be made or closed first, or after a refusal's close",
             ordered(say, listOf(
                 "val wait = RfedLink.expectHello(node) ?: return Said.Unusable",
-                "val answer = wait.answer.await()",
+                "val heard = wait.answer.await()",
                 "BackupRules.outcomeOf(answered = answer != null, ok = answer?.optBoolean(\"ok\") == true, reason = reason)",
                 "BackupRules.Outcome.NOT_MADE -> Said.NotMade",
                 "wait.ended.await()",

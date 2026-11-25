@@ -68,13 +68,13 @@ class DistroFirstResubscribeTest {
     fun aHelloWaitsForTheStackAndRunsOneAtATimeOnANode() {
         // The registrations a run compares with are the stack's.
         val hello = src("service/RfedHello.kt")
-        val take = hello.substringAfter("fun take(app: RetichatApp, node: String, answer: JSONObject, ran: List<CompletableDeferred<Unit>> = emptyList()) {").substringBefore("    /**")
-        assertTrue(ordered(take, "if (!StackRuntime.isReady || node in running) {", "waiting[node] = Pending(answer, (parked?.ran.orEmpty() + ran).toMutableList())"))
+        val take = hello.substringAfter("internal fun take(").substringBefore("    /**")
+        assertTrue(ordered(take, "if (!StackRuntime.isReady || node in running) {", "waiting[node] = Pending(answer, (parked?.ran.orEmpty() + ran).toMutableList(), said)"))
         assertTrue(
-            "a hello accepted during a run is run after it, on the node's held link",
-            ordered(take, "RfedLink.holding(node) { run(app, node, pending.answer) }", "val more = waiting.remove(node)"),
+            "a hello accepted during a run is run after it, on the node's held link, with the hello it answers",
+            ordered(take, "RfedLink.holding(node) { run(app, node, pending.answer, pending.said) }", "val more = waiting.remove(node)"),
         )
-        assertTrue(hello.substringAfter("fun onStackReady(app: RetichatApp) {").substringBefore("    /**").contains("take(app, node, pending.answer, pending.ran)"))
+        assertTrue(hello.substringAfter("fun onStackReady(app: RetichatApp) {").substringBefore("    /**").contains("take(app, node, pending.answer, pending.ran, pending.said)"))
         val start = src("service/StackRuntime.kt").substringAfter("private suspend fun startIfNeeded(")
         assertTrue("the answers that waited run once the start has finished", ordered(start, "isReady = ok", "deferred.complete(ok)", "RfedHello.onStackReady(app)"))
     }
@@ -85,12 +85,12 @@ class DistroFirstResubscribeTest {
         // and hold every collection (RfedHello.collect waits for the run's end). An Error
         // counts as well: a stale .so throws UnsatisfiedLinkError (10-19).
         val take = src("service/RfedHello.kt")
-            .substringAfter("fun take(app: RetichatApp, node: String, answer: JSONObject, ran: List<CompletableDeferred<Unit>> = emptyList()) {")
+            .substringAfter("internal fun take(")
             .substringBefore("    /**")
         assertTrue(
             "an error in a run is said, cancellation passes, the run's waits end, and the next hello still runs",
             ordered(
-                take, "RfedLink.holding(node) { run(app, node, pending.answer) }", "catch (e: CancellationException)", "throw e",
+                take, "RfedLink.holding(node) { run(app, node, pending.answer, pending.said) }", "catch (e: CancellationException)", "throw e",
                 "catch (e: Throwable)", "Log.e(", "pending.ran.forEach { it.complete(Unit) }", "val more = waiting.remove(node)",
             ),
         )

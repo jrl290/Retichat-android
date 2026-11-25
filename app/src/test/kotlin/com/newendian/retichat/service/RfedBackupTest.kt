@@ -200,7 +200,7 @@ class RfedBackupTest {
             "RfedDistroClient.atHello(app, node, listedDistros(hello), first.unregisterDistros)",
             "if (pulls && first.pullDistros) {",
             "RfedNotifyRegistrar.atHello(app, node, first.registerRelays, first.unregisterRelays)",
-            "if (pulls && first.fetchLxmf && node == RfedBackup.nodeInUse(app)) PropagationSync.runOnce(app)",
+            "if (pulls && first.fetchLxmf && node == RfedBackup.nodeInUse(app)) {",
             "app.rfedChannelClient.unsubscribeListed(channel, node)",
             "app.rfedChannelClient.subscribeListed(channel, node)",
             "if (pulls) {",
@@ -303,8 +303,43 @@ class RfedBackupTest {
         val home = member(backup, "private suspend fun linkHome(")
         assertTrue(ordered(home, "RfedHello.say(app, home)", "RfedHello.Said.Unusable -> return", "if (StackRuntime.stops != stops) return",
             "BackupRules.afterHome(outcome, activated(app), backup != null)", "BackupRules.AfterHome.OVER -> over(app, why)"))
-        assertTrue(ordered(member(backup, "fun atStart("), "listen(app)", "if (RfedLink.holdsNoLink(home(app))) return", "linkHome(app, \"at this start\", stops)"))
+        assertTrue(ordered(member(backup, "fun atStart("), "listen(app)", "if (RfedLink.holdsNoLink(home(app))) {", "linkHome(app, \"at this start\", stops)"))
         assertTrue(src("service/StackRuntime.kt").contains("RfedBackup.atStart(app)"))
+    }
+
+    @Test
+    fun aStartOrAWakeLinksHomeFirstAndTheBackupOnlyWhenHomeCannotBeLinked() {
+        // The M5's emulator, 2026-11-25: a start with the backup activated
+        // opened the backup's link with an active hello beside home's attempt
+        // (the channels' links went to the node in use); home answered, the way
+        // back's silent hello raced that active one, and the active one landed
+        // last. RFed.md §7.3, "app, started or woken": home first, the backup
+        // only when the link to home cannot be made.
+        assertEquals("home's attempt under way: home is the node in use",
+            home, BackupRules.inUseOf(home, b, activated = true, homeBack = false, homeFirst = true))
+        assertEquals("home could not be linked: the backup", b, BackupRules.inUseOf(home, b, activated = true, homeBack = false, homeFirst = false))
+        assertEquals("and no active hello goes to the backup meanwhile", BackupRules.Hello.SILENT,
+            BackupRules.helloOf(b, b, activated = true, homeBack = false, givingUp = null, over = false, overSince = null, woken = false, homeFirst = true))
+        assertEquals("after it, the backup in use is said its active hello", BackupRules.Hello.ACTIVE,
+            BackupRules.helloOf(b, b, activated = true, homeBack = false, givingUp = null, over = false, overSince = null, woken = false, homeFirst = false))
+        assertEquals("a wake naming the backup links it, with its active hello", BackupRules.Hello.ACTIVE,
+            BackupRules.helloOf(b, b, activated = true, homeBack = false, givingUp = null, over = false, overSince = null, woken = true, homeFirst = true))
+        assertTrue(member(backup, "fun nodeInUse(").contains("BackupRules.inUseOf(home(context), backup(context), activated(context), homeBack, homeFirst())"))
+        assertTrue(member(backup, "internal fun helloAt(").contains("homeFirst = homeFirst(),"))
+
+        // Counted when asked for, before anything else of the start can link
+        // a node (the channels' links, the carrier), and before a wake's.
+        assertTrue(ordered(member(backup, "fun atStart("), "homeTries.incrementAndGet()", "scope.launch { linkHome(app, \"at this start\", stops) }"))
+        val stack = member(src("service/StackRuntime.kt"), "private suspend fun bootstrap(")
+        assertTrue(ordered(stack, "RfedBackup.atStart(app)", "app.rfedChannelClient.scheduleResubscribeOnRfedChannelActive("))
+        assertTrue(ordered(member(backup, "suspend fun collect("), "homeTurn.withLock {", "RfedHello.say(app, backup)",
+            "homeTries.incrementAndGet()", "linkHome(app, why, StackRuntime.stops)"))
+        // One attempt at a time; home's attempt ends before the backup is linked,
+        // and a later attempt waiting its turn decides instead.
+        val linkHome = member(backup, "private suspend fun linkHome(")
+        assertTrue(ordered(linkHome, "homeTurn.withLock {", "RfedHello.say(app, home)", "homeTries.decrementAndGet()",
+            "if (homeFirst()) return@withLock", "BackupRules.AfterHome.BACKUP_IN_USE -> {", "backup?.let { RfedHello.say(app, it) }",
+            "BackupRules.AfterHome.OVER -> over(app, why)", "} finally {", "if (counted) {", "homeTries.decrementAndGet()"))
     }
 
     @Test
@@ -316,7 +351,7 @@ class RfedBackupTest {
         assertEquals(BackupRules.Role.IN_USE, BackupRules.roleOf(b, home, b, activated = true, homeBack = false, givingUp = false))
         // Its acceptance of the hello that activates it is what records it.
         assertTrue(ordered(member(backup, "fun onHello("),
-            "if (ok && !activated(app) && (over?.node == node || wokenBy == node)) {",
+            "if (ok && said.active && !activated(app) && (over?.node == node || wokenBy == node)) {",
             "UserPreferences.setRfedBackupActivated(app, true)", "over = null"))
         // Posts, Distro Sync, registrations, LXMF (the carrier and /get) go to the node in use.
         assertTrue(src("service/RfedChannelClient.kt").contains("RfedBackup.serving(appContext, identityHashHex).takeIf { RfedLink.destHash(it) != null }"))
@@ -330,6 +365,63 @@ class RfedBackupTest {
         assertTrue(member(backup, "private fun onNodeHeard(").contains("if (node == home && activated(app) && StackRuntime.isReady) scope.launch { RfedLink.ensure(app, home) }"))
     }
 
+    @Test
+    fun lxmfHeldAtTheNodeInUseIsFetchedOnceTheCarrierIsSetThere() {
+        // The M5's emulator, 2026-11-25: at the switch over the run after the
+        // backup's activating hello fetched LXMF before the carrier was set for
+        // the backup (its lxmf.propagation announce came 0.9 s later); the
+        // router tried a link of its own to the backup's lxmf.propagation,
+        // failed (0xF1), and nothing fetched again. Now the fetch is owed, and
+        // the carrier's being set at that node runs it, once.
+        val owed = OwedFetch()
+        assertFalse("nothing owed, nothing goes", owed.carrierSet(b))
+        owed.owe(b)
+        assertEquals(b, owed.owedAt())
+        assertTrue("the carrier set at that node: the fetch goes", owed.carrierSet(b))
+        assertFalse("once", owed.carrierSet(b))
+        assertNull(owed.owedAt())
+        owed.owe(b)
+        owed.owe(b)
+        assertTrue("owed twice, it is still one", owed.carrierSet(b))
+        assertFalse(owed.carrierSet(b))
+        owed.owe(home)
+        owed.owe(b)
+        assertTrue("the last owed is the one", owed.carrierSet(b))
+        // The node in use changed: the carrier set at another node drops it...
+        owed.owe(b)
+        assertFalse(owed.carrierSet(home))
+        assertNull(owed.owedAt())
+        assertFalse(owed.carrierSet(b))
+        // ...and the change itself clears it (RfedBackup.publishState, the stack's stop).
+        owed.owe(b)
+        owed.clear()
+        assertFalse(owed.carrierSet(b))
+
+        // The run fetches at once only through a carrier set at the node in
+        // use (or from a node set in Settings, which needs none); else it owes.
+        val run = member(hello, "private suspend fun run(")
+        assertTrue(ordered(run,
+            "if (pulls && first.fetchLxmf && node == RfedBackup.nodeInUse(app)) {",
+            "if (PropagationSync.hasOverride(app) || RfedPropagationCarrier.sync(app, node) != null) {",
+            "PropagationSync.runOnce(app)",
+            "} else {",
+            "RfedPropagationCarrier.oweFetch(app, node)",
+        ))
+        // The carrier's being set there, on the event of the node's
+        // lxmf.propagation announce, runs it: no timer, no second try.
+        val carrier = src("service/RfedPropagationCarrier.kt")
+        assertTrue(ordered(member(carrier, "fun sync("), "if (node != RfedBackup.nodeInUse(app)) return null",
+            "carriedNode = if (carried != null) node else null", "if (carried != null) runOwed(app, node)"))
+        assertTrue(ordered(member(carrier, "fun oweFetch("), "owed.owe(node)", "if (carried != null && carriedNode == node) runOwed(app, node)"))
+        assertTrue(ordered(member(carrier, "private fun runOwed("), "if (!owed.carrierSet(node)) return", "scope.launch { PropagationSync.runOnce(app) }"))
+        assertTrue(carrier.contains("RfedProtocol.onPropagationHeard { node -> sync(app, node) }"))
+        assertFalse(carrier.contains("delay(") || carrier.contains("withTimeout"))
+        // Dropped when the node in use changes, and at the stack's stop.
+        assertTrue(ordered(member(backup, "private fun publishState("), "val now = nodeInUse(context)",
+            "if (before != null && before != now) RfedPropagationCarrier.dropOwedFetch()"))
+        assertTrue(member(backup, "fun onStackStopped(").contains("RfedPropagationCarrier.dropOwedFetch()"))
+    }
+
     // ── Back ──
 
     @Test
@@ -339,10 +431,8 @@ class RfedBackupTest {
         // The first hello home answers while activated starts it.
         assertTrue(ordered(member(backup, "fun onHello("), "if (ok && activated(app)) {", "homeBack = true", "scope.launch { back(app) }"))
         val back = member(backup, "private suspend fun back(")
-        assertTrue(ordered(back, "if (!backRunning.compareAndSet(false, true)) return", "RfedHello.say(app, backup)"))
-        // Whichever hello started the run on the way back, its end closes the
-        // link and records the backup as silent.
-        assertTrue(ordered(member(backup, "fun wentBack("), "RfedLink.close(node)",
+        assertTrue(ordered(back, "if (!backRunning.compareAndSet(false, true)) return", "RfedLink.close(backup)", "RfedHello.say(app, backup)",
+            "is RfedHello.Said.Ran -> if (BackupRules.wentBack(said.said)) {", "RfedLink.close(backup)",
             "UserPreferences.setRfedBackupActivated(app, false)", "homeBack = false"))
         // At the backup on the way back: only what waits, pulled there; nothing else is said.
         val run = member(hello, "private suspend fun run(")
@@ -351,8 +441,54 @@ class RfedBackupTest {
         assertTrue(ordered(waits, "RfedProtocol.afterHello(RfedBackup.everything(app), hello)",
             "if (waits.pullDistros) RfedDistroClient.pull(app, node)",
             "for (channel in waits.pullChannels) app.rfedChannelClient.pullListed(channel, node)",
-            "BackupRules.Role.BACK -> RfedBackup.wentBack(app, node)",
-            "BackupRules.Role.GIVING_UP -> RfedBackup.forget(app, node)"))
+            "if (role == BackupRules.Role.GIVING_UP) RfedBackup.forget(app, node)"))
+    }
+
+    @Test
+    fun theWayBackRecordsSilentOnlyOnTheSilentHelloItsOwnLinkTook() {
+        // The M5's emulator, 2026-11-25: a run started by the active hello's
+        // answer recorded the backup silent ("is silent again") while the way
+        // back's own silent hello ended unanswered ("cannot be linked"), and
+        // the backup kept the device active. Now each answer says which hello
+        // it answers; the way back closes the backup's link first, says the
+        // silent hello on a link of its own, and records silent only on that
+        // hello's acceptance.
+        assertEquals("an active hello taken after home answered: nothing is done for it",
+            BackupRules.Role.SUPERSEDED, BackupRules.roleOf(b, home, b, activated = true, homeBack = true, givingUp = false, said = BackupRules.Hello.ACTIVE))
+        assertEquals(BackupRules.Role.BACK, BackupRules.roleOf(b, home, b, activated = true, homeBack = true, givingUp = false, said = BackupRules.Hello.SILENT))
+        assertTrue(BackupRules.wentBack(BackupRules.Hello.SILENT))
+        assertFalse(BackupRules.wentBack(BackupRules.Hello.ACTIVE))
+        assertFalse(BackupRules.wentBack(BackupRules.Hello(true, 94L)))
+        assertFalse(BackupRules.wentBack(BackupRules.Hello.NONE))
+        assertEquals("from home's answer on, every hello at the backup is silent, a wake's too", BackupRules.Hello.SILENT,
+            BackupRules.helloOf(b, b, activated = true, homeBack = true, givingUp = null, over = false, overSince = null, woken = true, homeFirst = true))
+
+        // Each answer carries the hello it answers: each hello set at app-links has its own callback.
+        assertTrue(member(link, "private fun applyHello(").contains("{ json -> heardHello(app, node, json, wanted) }"))
+        assertTrue(ordered(member(link, "private fun heardHello("), "RfedBackup.onHello(app, node, answer, said)",
+            "it.answer.complete(Heard(answer, said))", "scope.launch { helloAnswered(app, node, answer, waits, said) }"))
+        assertTrue(member(link, "private suspend fun helloAnswered(").contains("RfedHello.take(app, node, answer, waits.map { it.ran }, said)"))
+        assertTrue(member(hello, "internal suspend fun say(").contains("Said.Ran(heard!!.said)"))
+        val run = member(hello, "private suspend fun run(")
+        assertTrue(ordered(run, "val role = RfedBackup.roleAt(app, node, said)", "if (role == BackupRules.Role.SUPERSEDED) {", "return"))
+        // Only the way back's own outcome records it: one line, whatever came of it.
+        val back = member(backup, "private suspend fun back(")
+        assertTrue(ordered(back,
+            "RfedLink.close(backup)",
+            "when (val said = RfedHello.say(app, backup)) {",
+            "is RfedHello.Said.Ran -> if (BackupRules.wentBack(said.said)) {",
+            "UserPreferences.setRfedBackupActivated(app, false)",
+            "it is silent again",
+            "} else {",
+            "it stays activated there until home's next hello",
+            "is RfedHello.Said.Refused -> {",
+            "else -> Log.w(TAG, \"back home: the backup \${backup.take(8)} cannot be linked;",
+        ))
+        assertFalse("the run at the backup records nothing of the way back", hello.contains("wentBack") || backup.contains("fun wentBack(app"))
+        // Activated only by an active hello the backup took; the switch over says it on a link of its own too.
+        assertTrue(member(backup, "internal fun onHello(").contains("if (ok && said.active && !activated(app) && (over?.node == node || wokenBy == node)) {"))
+        assertTrue(ordered(member(backup, "private suspend fun over("), "synchronized(overLock) { over = Over(backup, since) }",
+            "RfedLink.close(backup)", "RfedHello.say(app, backup)"))
     }
 
     // ── Wakes ──
@@ -363,7 +499,7 @@ class RfedBackupTest {
         assertEquals("on the way back, the silent hello", BackupRules.Hello.SILENT,
             BackupRules.helloOf(b, b, activated = true, homeBack = true, givingUp = null, over = false, overSince = null, woken = true))
         val collect = member(backup, "suspend fun collect(")
-        assertTrue(ordered(collect, "if (named != null && named == backup) {", "if (!activated(app)) synchronized(overLock) { wokenBy = backup }",
+        assertTrue(ordered(collect, "if (named != null && named == backup) {", "homeTurn.withLock {", "synchronized(overLock) { wokenBy = backup }", "if (!activated(app)) RfedLink.close(backup)",
             "RfedHello.say(app, backup)", "wokenBy = null", "RfedHello.say(app, home(app))", "return",
             "linkHome(app, why, StackRuntime.stops)"))
         // The wakes acted on are those that name home or the backup (§6.3).

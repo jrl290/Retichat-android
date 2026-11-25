@@ -138,7 +138,7 @@ class PullPageTest {
         // rfed.link's ACTIVE edge and the hello's answer run on those scopes.
         val link = src("service/RfedLink.kt")
         val ensure = between(link, "suspend fun ensure(", "    /**")
-        assertTrue(between(link, "private fun heardHello(", "    /**").contains("scope.launch { helloAnswered(app, node, answer, waits) }"))
+        assertTrue(between(link, "private fun heardHello(", "    /**").contains("scope.launch { helloAnswered(app, node, answer, waits, said) }"))
         assertTrue(ensure.contains("scope.launch { onActive(app, node) }"))
         assertTrue(between(src("service/RfedHello.kt"), "fun take(", "    /**").contains("scope.launch {"))
     }
