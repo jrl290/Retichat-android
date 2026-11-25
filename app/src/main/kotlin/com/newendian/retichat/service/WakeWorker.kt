@@ -148,13 +148,4 @@ class WakeWorker(
         }
         return Result.success()
     }
-
-    /**
-     * One-shot propagation poll — delegates to [PropagationSync] so the
-     * foreground 5-min timer and the FCM/expedited-worker path share the
-     * same logic.
-     */
-    private suspend fun runPropagationOnce(app: RetichatApp) {
-        PropagationSync.runOnce(applicationContext)
-    }
 }

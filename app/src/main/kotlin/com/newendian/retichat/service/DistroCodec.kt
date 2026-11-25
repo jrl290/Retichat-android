@@ -53,77 +53,6 @@ object DistroCodec {
         "lxma://$deliveryHashHex:$publicKeyHex"
 
     /**
-     * RFed answers register/unregister/announce with msgpack `true`, or an
-     * array whose first element is `true` (older nodes). Anything else is a
-     * refusal.
-     */
-    fun isAffirmative(response: ByteArray?): Boolean {
-        if (response == null || response.isEmpty()) return false
-        val b0 = response[0].toInt() and 0xff
-        if (b0 == 0xc3) return true
-        if (b0 and 0xf0 == 0x90 && response.size >= 2) return (response[1].toInt() and 0xff) == 0xc3
-        return false
-    }
-
-    /**
-     * What RFed's answer that is not a yes came to, said as it happened (James's
-     * truth rule): null is no answer at all (the link did not come up inside its
-     * 5 s, or the request got no response), which is never a refusal; an answer
-     * that is not a yes is a refusal, said with what came back. "RFed did not
-     * answer the pre-signed announce" / "RFed refused the pre-signed announce
-     * (it answered false)". Until 2026-10-10 Android said "RFed refused the
-     * pre-signed announce (resp=null bytes)" for a device that was offline.
-     */
-    fun notAYes(request: String, response: ByteArray?): String =
-        if (response == null) "RFed did not answer the $request"
-        else "RFed refused the $request (it answered ${describeAnswer(response)})"
-
-    /**
-     * An answer for the log: RFed's refusals are msgpack `false` (destinations.rs
-     * `fail`) or nil, said as such; anything else as its size and first bytes.
-     */
-    fun describeAnswer(response: ByteArray): String {
-        if (response.size == 1) {
-            when (response[0].toInt() and 0xff) {
-                0xc2 -> return "false"
-                0xc0 -> return "nil"
-            }
-        }
-        val head = response.take(16).joinToString("") { "%02x".format(it) }
-        val more = if (response.size > 16) "…" else ""
-        return "${response.size} byte(s): $head$more"
-    }
-
-    /** msgpack nil — the body of `/rfed/pull` on `rfed.distro.register`. */
-    val MSGPACK_NIL: ByteArray = byteArrayOf(0xc0.toByte())
-
-    /**
-     * Decode `/rfed/pull`: `[[[bin(16) distro_hash, bin blob], ...], bool more]`.
-     * Returns the pairs and the `more` flag, or null when malformed.
-     */
-    fun decodePullResponse(data: ByteArray): Pair<List<Pair<ByteArray, ByteArray>>, Boolean>? {
-        val h = intArrayOf(0)
-        val outer = readArrayCount(data, h) ?: return null
-        if (outer != 2) return null
-        val n = readArrayCount(data, h) ?: return null
-        val pairs = ArrayList<Pair<ByteArray, ByteArray>>(n)
-        repeat(n) {
-            val inner = readArrayCount(data, h) ?: return null
-            if (inner != 2) return null
-            val hash = readBin(data, h) ?: return null
-            val blob = readBin(data, h) ?: return null
-            pairs.add(hash to blob)
-        }
-        if (h[0] >= data.size) return null
-        val more = when (data[h[0]].toInt() and 0xff) {
-            0xc2 -> false
-            0xc3 -> true
-            else -> return null
-        }
-        return pairs to more
-    }
-
-    /**
      * The unwrap JSON's `fields` value (lxmf_rust::distro::DistroMessage::to_json,
      * read with org.json `opt("fields")`) as the msgpack bytes of the
      * message's LXMF fields map: the input [com.newendian.retichat.bridge.LxmfFields.decode]
@@ -263,39 +192,6 @@ object DistroCodec {
             sourceHex.equals(deviceHex, ignoreCase = true) ||
                 (distroHex != null && sourceHex.equals(distroHex, ignoreCase = true))
             )
-
-    private fun readArrayCount(data: ByteArray, h: IntArray): Int? {
-        if (h[0] >= data.size) return null
-        val tag = data[h[0]].toInt() and 0xff
-        h[0]++
-        return when {
-            tag and 0xf0 == 0x90 -> tag and 0x0f
-            tag == 0xdc -> { if (h[0] + 2 > data.size) return null; val n = u16(data, h[0]); h[0] += 2; n }
-            tag == 0xdd -> { if (h[0] + 4 > data.size) return null; val n = u32(data, h[0]); h[0] += 4; n }
-            else -> null
-        }
-    }
-
-    private fun readBin(data: ByteArray, h: IntArray): ByteArray? {
-        if (h[0] >= data.size) return null
-        val tag = data[h[0]].toInt() and 0xff
-        h[0]++
-        val len = when (tag) {
-            0xc4 -> { if (h[0] + 1 > data.size) return null; val n = data[h[0]].toInt() and 0xff; h[0] += 1; n }
-            0xc5 -> { if (h[0] + 2 > data.size) return null; val n = u16(data, h[0]); h[0] += 2; n }
-            0xc6 -> { if (h[0] + 4 > data.size) return null; val n = u32(data, h[0]); h[0] += 4; n }
-            else -> return null
-        }
-        if (h[0] + len > data.size) return null
-        val out = data.copyOfRange(h[0], h[0] + len)
-        h[0] += len
-        return out
-    }
-
-    private fun u16(d: ByteArray, i: Int) = ((d[i].toInt() and 0xff) shl 8) or (d[i + 1].toInt() and 0xff)
-    private fun u32(d: ByteArray, i: Int) =
-        ((d[i].toInt() and 0xff) shl 24) or ((d[i + 1].toInt() and 0xff) shl 16) or
-            ((d[i + 2].toInt() and 0xff) shl 8) or (d[i + 3].toInt() and 0xff)
 
     fun hexToBytes(hex: String): ByteArray? {
         if (hex.length % 2 != 0) return null

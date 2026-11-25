@@ -279,7 +279,7 @@ object RfedDistroClient {
     /**
      * One pull at a time, in the order they are asked for (DESIGN_PRINCIPLES
      * §5). RFed drains each page as it serves it, so two pulls at once split the
-     * queue between them: the stack start's pull ([DistroFirst]) could come back
+     * queue between them: a hello's pull (RfedHello) could come back
      * empty and let the persisted channels be re-subscribed while a wake's pull
      * still held a sibling's leave, the gap this closes. Each pull is bounded by
      * its rounds' own 5 s budgets, so the next one always gets its turn.

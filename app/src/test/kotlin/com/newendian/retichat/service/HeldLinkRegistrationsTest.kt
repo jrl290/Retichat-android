@@ -10,7 +10,7 @@ import java.io.File
  * ACTIVE edge that came while a send was running, and owed until proved.
  *
  * Since RFed's standard, version 3 (Android 18caf3b), neither goes on a held
- * link of its own (HeldLinkRegistrations has no caller now): the relays at the
+ * link of its own (HeldLinkRegistrations is gone): the relays at the
  * home node are brought in step by the hello on each new link (RFed-spec-next
  * RFed.md §3.2, §6.2), and the token goes to the push bridge's `rfed.push`,
  * after its old-form removal is proved (§6.4, §11.4). Checked in the source,

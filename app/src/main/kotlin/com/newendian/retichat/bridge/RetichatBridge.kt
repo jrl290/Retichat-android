@@ -56,30 +56,6 @@ interface MessageStateCallback {
 }
 
 /**
- * Callback interface for receiving inbound RFed channel blobs (push fanout).
- *
- * Wire format: `blob = channel_hash(16) | inner_blob(*)`.
- * Implementations should look up the channel by `channel_hash` then
- * call [RetichatBridge.channelLxmUnpack] on the full blob to validate
- * the LXMF signature.
- */
-@Keep
-interface RfedBlobCallback {
-    fun onBlob(blob: ByteArray)
-}
-
-/**
- * A wake RFed sent to this device's own `rfed.notify` relay over the mesh
- * (service/MeshWake.kt): its payload, a msgpack map (RFed-spec Notify.md
- * "Wake packet"). Fires on a Rust Transport thread already attached to the
- * JVM: hand the work to a coroutine scope inside `onWake`.
- */
-@Keep
-interface MeshWakeCallback {
-    fun onWake(payload: ByteArray)
-}
-
-/**
  * Callback interface for APP_LINK status transitions. Fires on a Rust
  * background thread already attached to the JVM — marshal to a coroutine
  * scope inside `onStatus` if you need to touch UI state.
@@ -819,19 +795,6 @@ object RetichatBridge {
     fun distroPrivateKey(handle: Long): ByteArray? = nativeDistroPrivateKey(handle)
     /** The distro's lxmf.delivery hash — the address senders use. */
     fun distroDeliveryHash(handle: Long): ByteArray? = nativeDistroDeliveryHash(handle)
-    /** msgpack [device_pubkey, distro_pubkey, sig(device_pubkey)] for /rfed/distro/register|unregister. */
-    fun distroRegisterPayload(deviceHandle: Long, distroHandle: Long): ByteArray? =
-        nativeDistroRegisterPayload(deviceHandle, distroHandle)
-    /** msgpack [distro_hash, distro_pubkey, sig(distro_hash)] for /rfed/distro/list. */
-    fun distroListPayload(distroHandle: Long): ByteArray? = nativeDistroListPayload(distroHandle)
-    /**
-     * The pre-signed lxmf.delivery announce RFed replays on the distro's
-     * behalf. Its app_data is `[announce_name | nil, nil, [0xD0]]`
-     * (DISPLAY_NAMES.md §2.2): [announceName] is the raw Announce Display
-     * Name, null or empty for none; it is cleaned natively.
-     */
-    fun distroAnnouncePayload(distroHandle: Long, announceName: String?): ByteArray? =
-        nativeDistroAnnouncePayload(distroHandle, announceName?.takeIf { it.isNotEmpty() }?.toByteArray(Charsets.UTF_8))
     /**
      * Decrypt a fan-out blob with the distro identity. Returns JSON
      * (source_hash, timestamp, title, content, is_delivery_notification,
@@ -1149,9 +1112,6 @@ object RetichatBridge {
     private external fun nativeDistroGenerate(): ByteArray?
     private external fun nativeDistroPrivateKey(handle: Long): ByteArray?
     private external fun nativeDistroDeliveryHash(handle: Long): ByteArray?
-    private external fun nativeDistroRegisterPayload(deviceHandle: Long, distroHandle: Long): ByteArray?
-    private external fun nativeDistroListPayload(distroHandle: Long): ByteArray?
-    private external fun nativeDistroAnnouncePayload(distroHandle: Long, announceName: ByteArray?): ByteArray?
     private external fun nativeDistroUnwrap(distroHandle: Long, blob: ByteArray): String?
     private external fun nativeWatchAnnounce(destHash: ByteArray)
     private external fun nativeUnwatchAnnounce(destHash: ByteArray)
@@ -1428,49 +1388,6 @@ object RetichatBridge {
         router: Long, destHash: ByteArray, appName: String, aspectsCsv: String,
         payload: ByteArray, callback: AppLinkSendCallback
     ): Int
-
-    // -------------------------------------------------------------------
-    // RFed Delivery — inbound channel blob endpoint
-    // -------------------------------------------------------------------
-
-    /**
-     * Register an inbound rfed.delivery destination so the rfed server can
-     * push channel blobs to this device. The callback fires on a Rust
-     * background thread (already attached to the JVM) — bridge to Kotlin's
-     * Main/IO dispatcher inside `onBlob` if needed.
-     */
-    fun rfedDeliveryStart(identityHandle: Long, callback: RfedBlobCallback): Boolean =
-        nativeRfedDeliveryStart(identityHandle, callback) == 0
-
-    /** Announce the local rfed.delivery so the server flushes deferred blobs. */
-    fun rfedDeliveryAnnounce(): Boolean = nativeRfedDeliveryAnnounce() == 0
-
-    /** Tear down the rfed.delivery endpoint. */
-    fun rfedDeliveryStop(): Boolean = nativeRfedDeliveryStop() == 0
-
-    private external fun nativeRfedDeliveryStart(identityHandle: Long, callback: RfedBlobCallback): Int
-    private external fun nativeRfedDeliveryAnnounce(): Int
-    private external fun nativeRfedDeliveryStop(): Int
-
-    // -------------------------------------------------------------------
-    // Mesh wake — this device as its own RFed Notify relay (MeshWake.kt)
-    // -------------------------------------------------------------------
-
-    /**
-     * Host `rfed.notify` under [identityHandle]'s identity and publish it, so
-     * the RFed node has a path to it; each wake's payload goes to [callback].
-     * Returns the 16-byte destination hash, the relay hash to register with
-     * RFed, or null on failure ([lastError]). Port of
-     * `RetichatBridge.meshWakeStart` in Retichat-ios.
-     */
-    fun notifyRelayStart(identityHandle: Long, callback: MeshWakeCallback): ByteArray? =
-        nativeNotifyRelayStart(identityHandle, callback)
-
-    /** Stop hosting `rfed.notify` (a no-op when not started). */
-    fun notifyRelayStop(): Boolean = nativeNotifyRelayStop() == 0
-
-    private external fun nativeNotifyRelayStart(identityHandle: Long, callback: MeshWakeCallback): ByteArray?
-    private external fun nativeNotifyRelayStop(): Int
 
     // -------------------------------------------------------------------
     // Channel crypto / stamp / LXM pack-unpack

@@ -79,10 +79,5 @@ object PropagationStream {
         return true
     }
 
-    /** `[true, nil]`: msgpack fixarray-2 whose first element is true. */
-    internal fun openAccepted(response: ByteArray?): Boolean =
-        response != null && response.size >= 2 &&
-            (response[0].toInt() and 0xff) == 0x92 && (response[1].toInt() and 0xff) == 0xc3
-
     private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it) }
 }

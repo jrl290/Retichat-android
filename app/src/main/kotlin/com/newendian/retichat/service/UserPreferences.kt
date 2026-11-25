@@ -45,8 +45,6 @@ object UserPreferences {
     // ── New keys (iOS parity) ──────────────────────────────────────────
     /** DISPLAY_NAMES.md §1: on channel posts only. Never falls back to another name. */
     const val PREF_KEY_CHANNEL_DISPLAY_NAME = "channel_display_name"
-    /** rfed.notify destination hash (32-char hex), empty when push disabled. */
-    const val PREF_KEY_RFED_NOTIFY_HASH = "rfed_notify_hash"
     /** Last-seen FCM registration token (variable length). */
     const val PREF_KEY_FCM_DEVICE_TOKEN = "fcm_device_token"
     /** Optional override of the LXMF propagation node hash (32-char hex). */
@@ -65,8 +63,6 @@ object UserPreferences {
     /** Comma-separated channel hashes opted-in to notifications (default off). */
     const val PREF_KEY_CHANNEL_NOTIFICATIONS_ON = "channel_notifications_on"
     const val PREF_KEY_CHANNEL_PUSH_ENABLED     = "channel_push_enabled"
-    /** This device's own RFed Notify relay as last registered (MeshWake.kt); absent when none is. */
-    const val PREF_KEY_MESH_WAKE_RELAY_HEX = "mesh_wake_relay_hex"
 
     /**
      * The placeholder Android sent as the name of every user who never set
@@ -315,15 +311,6 @@ object UserPreferences {
         prefs(context).edit().putLong("rfed_distro_announced_$node", at).apply()
     }
 
-    fun getRfedNotifyHash(context: Context): String =
-        normalizedHex(prefs(context).getString(PREF_KEY_RFED_NOTIFY_HASH, ""))
-
-    fun setRfedNotifyHash(context: Context, hex: String) {
-        prefs(context).edit()
-            .putString(PREF_KEY_RFED_NOTIFY_HASH, normalizedHex(hex))
-            .apply()
-    }
-
     fun getRfedLxmfPropOverride(context: Context): String =
         normalizedHex(prefs(context).getString(PREF_KEY_RFED_LXMF_PROP_OVERRIDE, ""))
 
@@ -342,24 +329,6 @@ object UserPreferences {
         prefs(context).edit()
             .putString(PREF_KEY_LXMF_PROPAGATION_HASH, normalizedHex(hex))
             .apply()
-    }
-
-    // ── Mesh wake ─────────────────────────────────────────────────────
-
-    /**
-     * The device's own RFed Notify relay (MeshWake.kt) as last registered
-     * with the RFed node, so it can be unregistered once no Bluetooth radio
-     * is configured or the node changes; null when none is registered. Port
-     * of `UserPreferences.meshWakeRelayHex` in Retichat-ios.
-     */
-    fun getMeshWakeRelayHex(context: Context): String? =
-        normalizedHex(prefs(context).getString(PREF_KEY_MESH_WAKE_RELAY_HEX, "")).ifEmpty { null }
-
-    fun setMeshWakeRelayHex(context: Context, hex: String?) {
-        val edit = prefs(context).edit()
-        if (hex.isNullOrEmpty()) edit.remove(PREF_KEY_MESH_WAKE_RELAY_HEX)
-        else edit.putString(PREF_KEY_MESH_WAKE_RELAY_HEX, normalizedHex(hex))
-        edit.apply()
     }
 
     // ── FCM token ─────────────────────────────────────────────────────

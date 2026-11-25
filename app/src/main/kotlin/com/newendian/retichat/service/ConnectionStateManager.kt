@@ -144,11 +144,6 @@ object ConnectionStateManager {
             // out of the box — the rest must opt in.  Every RFed operation
             // is on rfed.link since 2026-10-18 (RfedLink, RFed-spec Link.md).
             RetichatBridge.appLinkRegisterReconnect(routerHandle, "rfed.link")
-            RetichatBridge.appLinkRegisterReconnect(routerHandle, "fcm.register")
-            RetichatBridge.appLinkRegisterReconnect(routerHandle, "fcm.unregister")
-            RetichatBridge.appLinkRegisterReconnect(routerHandle, "apns.relay")
-            RetichatBridge.appLinkRegisterReconnect(routerHandle, "apns.register")
-            RetichatBridge.appLinkRegisterReconnect(routerHandle, "apns.unregister")
 
             RetichatBridge.appLinkRegisterStatusCallback(
                 routerHandle,
@@ -257,57 +252,11 @@ object ConnectionStateManager {
         }
     }
 
-    /**
-     * Open a held APP_LINK to [destHash]: AppLinks builds the link and holds
-     * it, and reports ACTIVE only once the link is established (not merely
-     * once a path is known, as for a one-shot link). Link establishment is
-     * bounded by the RNS protocol's own timeout, not by the 5 s send budget.
-     */
-    fun openHeldAppLink(destHash: ByteArray, app: String, aspectsCsv: String) {
-        val rh = routerHandle
-        if (rh == 0L) return
-        RetichatBridge.appLinkOpenPersistent(rh, destHash, app, aspectsCsv)
-    }
-
     /** Close the APP_LINK to [destHash] and tear down any link it holds. */
     fun closeAppLink(destHash: ByteArray) {
         val rh = routerHandle
         if (rh == 0L) return
         RetichatBridge.appLinkClose(rh, destHash)
-    }
-
-    /**
-     * Send a DATA packet on the APP_LINK to [destHash], which must already be
-     * ACTIVE, and await its delivery proof. Unlike [appLinkSendData] it never
-     * opens anything: it is for a held link whose ACTIVE edge the caller
-     * observed. False when the link is not ACTIVE or no proof came.
-     */
-    suspend fun sendDataOnActiveLink(
-        destHash: ByteArray,
-        app: String,
-        aspectsCsv: String,
-        payload: ByteArray,
-    ): Boolean = withContext(Dispatchers.IO) {
-        val rh = routerHandle
-        if (rh == 0L) return@withContext false
-        if (RetichatBridge.appLinkStatus(rh, destHash) != RetichatBridge.AppLinkStatus.ACTIVE) {
-            return@withContext false
-        }
-        suspendCoroutine { cont ->
-            val ok = RetichatBridge.appLinkSendAsync(
-                rh,
-                destHash,
-                app,
-                aspectsCsv,
-                payload,
-                object : AppLinkSendCallback {
-                    override fun onResult(status: Int) {
-                        cont.resume(status == RetichatBridge.AppLinkSendStatus.DELIVERED)
-                    }
-                },
-            )
-            if (!ok) cont.resume(false)
-        }
     }
 
     fun registerAppLinkPacketCallback(
@@ -735,31 +684,6 @@ object ConnectionStateManager {
      * stayed grey even though every rfed service was reachable.
      */
     fun rfedNodeLinkStatus(): Int = rfedNodeLinkStatusRuntime()
-
-    /**
-     * Whether the RFed node's route is slow (DESIGN_PRINCIPLES §1, "LoRa connections"):
-     * its rfed.link has not measured it fast (`AppLinks::route_speed`), and one not
-     * measured yet counts as slow, as for [slowRouteSend].
-     */
-    fun rfedRouteIsSlow(context: Context): Boolean {
-        val dest = RfedLink.destHash(UserPreferences.getEffectiveRfedNodeIdentityHash(context)) ?: return false
-        return RetichatBridge.appLinkRouteSpeed(dest) != RetichatBridge.RouteSpeed.FAST
-    }
-
-    /** The RFed node is reachable now: [waitForRfedReachable]'s check, once, without waiting. */
-    fun rfedReachableNow(): Boolean = rfedNodeLinkStatusRuntime() == RetichatBridge.AppLinkStatus.ACTIVE
-
-    /** Wait for rfed.node reachability, mirroring iOS `waitForRfedReachable`. */
-    suspend fun waitForRfedReachable(timeoutMs: Long): Boolean = withContext(Dispatchers.IO) {
-        val deadline = System.currentTimeMillis() + timeoutMs
-        while (System.currentTimeMillis() < deadline) {
-            if (rfedNodeLinkStatusRuntime() == RetichatBridge.AppLinkStatus.ACTIVE) {
-                return@withContext true
-            }
-            delay(250)
-        }
-        false
-    }
 
     /** Poll rfed.node reachability while the Settings screen is visible. */
     fun retainRfedNodeStatusMonitor() {

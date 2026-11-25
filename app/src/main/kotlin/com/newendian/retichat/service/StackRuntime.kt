@@ -4,7 +4,6 @@ import android.content.Context
 import android.util.Log
 import com.newendian.retichat.RetichatApp
 import com.newendian.retichat.bridge.AnnounceCallback
-import com.newendian.retichat.bridge.MeshWakeCallback
 import com.newendian.retichat.bridge.MessageCallback
 import com.newendian.retichat.bridge.MessageStateCallback
 import com.newendian.retichat.bridge.RetichatBridge
@@ -68,7 +67,8 @@ object StackRuntime {
      * How many times the stack has been stopped in this process ([restart]).
      * A request that saw no answer reads it to tell the stop's doing from a
      * failure (RfedDistroClient.pullOutcome), and a start's re-subscription
-     * reads it to know its stack was stopped under it (DistroFirst).
+     * reads it to know its stack was stopped under it
+     * (RfedChannelClient.scheduleResubscribeOnRfedChannelActive).
      */
     @Volatile var stops: Long = 0L
         private set

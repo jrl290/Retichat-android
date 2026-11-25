@@ -97,46 +97,6 @@ class RfedChannelClient(
         private const val TAG = "RfedChannel"
 
         /**
-         * The `/channel/stream/open` payload for a node announcing
-         * [nodeProtocolVersion]: [signed], the three-element `[value, pubkey,
-         * signature]`, and to a node of version 2 or later a fourth element,
-         * 2 — this client handles the channel push `/channel/delivery`
-         * (RFed-spec/Link.md). Never to an older node, which refuses a signed
-         * payload of four elements; it pushes the deprecated `/delivery`.
-         */
-        internal fun channelStreamBind(signed: ByteArray, nodeProtocolVersion: Int): ByteArray {
-            if (nodeProtocolVersion < 2) return signed
-            require(signed.isNotEmpty() && signed[0] == 0x93.toByte()) { "not a three-element signed payload" }
-            return byteArrayOf(0x94.toByte()) + signed.copyOfRange(1, signed.size) + byteArrayOf(0x02)
-        }
-
-        /**
-         * rfed's answer to `/channel/publish` (RFed-spec Link.md): `[true, nil]` is
-         * accepted, stored and fanned out (null here); `[false, reason]` gives the
-         * reason; no answer, or one that isn't either, says so.
-         */
-        internal fun publishRefusal(answer: ByteArray?): String? {
-            if (answer == null) return "no answer"
-            if (answer.size >= 2 && answer[0] == 0x92.toByte() && answer[1] == 0xc3.toByte()) return null
-            if (answer.size >= 2 && answer[0] == 0x92.toByte() && answer[1] == 0xc2.toByte()) {
-                val tag = if (answer.size > 2) answer[2].toInt() and 0xff else -1
-                val len = when {
-                    tag in 0xa0..0xbf -> tag - 0xa0
-                    tag == 0xd9 && answer.size > 3 -> answer[3].toInt() and 0xff
-                    else -> return "a refusal"
-                }
-                val start = if (tag == 0xd9) 4 else 3
-                if (answer.size < start + len) return "a refusal"
-                return String(answer, start, len, Charsets.UTF_8)
-            }
-            return "an unreadable answer ${answer.joinToString("") { "%02x".format(it) }}"
-        }
-
-        /** didResubscribeOnActive is once per process: a start after a Settings restart says so. */
-        internal const val ALREADY_RESUBSCRIBED =
-            "The persisted channels' re-subscription ran already in this process: it does not run again at this start"
-
-        /**
          * Derive the 16-byte channel hash from a channel name: the channel
          * IDENTITY hash (RFed-rust SPEC.md §1), the wire prefix of every
          * post and RFed's key for subscribe, pull, fan-out and notify. Not
@@ -178,14 +138,7 @@ class RfedChannelClient(
         internal fun pullStateKey(channel: ChannelEntity): String =
             pullStateKey(channel.id)
 
-        internal fun channelsForWakePull(channels: List<ChannelEntity>): List<ChannelEntity> =
-            channels.distinctBy { pullStateKey(it) }
-
-        /** The channels on [nodeIdentityHashHex]'s rfed node, once each. */
-        internal fun channelsOnNode(channels: List<ChannelEntity>, nodeIdentityHashHex: String): List<ChannelEntity> =
-            channelsForWakePull(channels.filter { it.rfedNodeIdentityHashHex.equals(nodeIdentityHashHex, ignoreCase = true) })
-
-        /** Pages one ACTIVE edge pulls per channel at most ([pullDeferredForNode]). */
+        /** Pages one run of pulls takes per channel at most ([pullPages]). */
         private const val ACTIVE_EDGE_PULL_PAGES = 8
 
         internal fun nextRfedLinkGeneration(
@@ -199,21 +152,6 @@ class RfedChannelClient(
             currentGeneration + 1
         } else {
             currentGeneration
-        }
-
-        internal fun liveStreamFilterIds(
-            channels: List<ChannelEntity>,
-            nodeIdentityHashHex: String,
-            openedChannelIds: Set<String>,
-        ): List<String> {
-            val normalizedNode = nodeIdentityHashHex.lowercase()
-            val normalizedOpened = openedChannelIds.mapTo(mutableSetOf()) { it.lowercase() }
-            return channels
-                .asSequence()
-                .filter { it.rfedNodeIdentityHashHex.equals(normalizedNode, ignoreCase = true) }
-                .map { it.id.lowercase() }
-                .filter { normalizedOpened.contains(it) }
-                .toList()
         }
     }
 
@@ -323,8 +261,6 @@ class RfedChannelClient(
      * process releases it.
      */
     private val heldPosts = ConcurrentHashMap<String, HeldPost>()
-    /** RFed node identity hashes whose channel.stream link we have already wired. */
-    private val trackedChannelStreamNodes = mutableSetOf<String>()
     /** Runtime-only channel ids whose conversation screen opened in this process. */
     private val openedChannelStreamIds = mutableSetOf<String>()
     private val channelStreamMutex = Mutex()
@@ -1386,34 +1322,6 @@ class RfedChannelClient(
             }
         }
 
-    /**
-     * Pull what [nodeIdentityHashHex] deferred for this device's channels on
-     * it, page by page. [RfedLink] calls it on every ACTIVE edge, after the
-     * stream is bound: a post deferred while the link was down is collected
-     * now, not on the next wake or rfed's re-send. A channel already pulling
-     * is left to that pull.
-     */
-    internal suspend fun pullDeferredForNode(nodeIdentityHashHex: String) {
-        val channels = channelsOnNode(channelDao.activeChannels(), nodeIdentityHashHex)
-        if (channels.isEmpty()) return
-        Log.i(TAG, "PULL on rfed.link ACTIVE: ${channels.size} channel(s) on ${nodeIdentityHashHex.take(8)}")
-        RfedLink.holding(nodeIdentityHashHex) { pullPages(channels, "on rfed.link ACTIVE") }
-    }
-
-    /**
-     * Pull the channels with push on, the ones RFed wakes this device for
-     * (RfedNotifyRegistrar), page by page as on an ACTIVE edge: the last step
-     * of [RfedCollect], over a slow route, where the other channels wait
-     * until they are opened.
-     */
-    internal suspend fun pullPushChannels() {
-        val push = UserPreferences.getChannelPushEnabled(appContext)
-        val channels = channelsForWakePull(channelDao.activeChannels().filter { it.id.lowercase() in push })
-        if (channels.isEmpty()) return
-        Log.i(TAG, "PULL of the channels with push on: ${channels.size}")
-        RfedLink.holding(channels.map { it.rfedNodeIdentityHashHex }) { pullPages(channels, "with push on") }
-    }
-
     /** One run of pulls, up to [ACTIVE_EDGE_PULL_PAGES] pages each, at [atNode] when given; a channel already pulling is left to that pull. */
     private suspend fun pullPages(channels: List<ChannelEntity>, what: String, atNode: String? = null) {
         for (channel in channels) {
@@ -1435,7 +1343,7 @@ class RfedChannelClient(
     // ── Inbound blob dispatch ──────────────────────────────────────────
 
     /**
-     * Called from the JNI rfed.delivery callback (via [StackRuntime]).
+     * Called for a `/channel/delivery` push on rfed.link ([RfedLink]).
      * Blob format: `channelHash(16) | innerBlob`.
      */
     suspend fun dispatchInboundBlob(blob: ByteArray): Boolean {

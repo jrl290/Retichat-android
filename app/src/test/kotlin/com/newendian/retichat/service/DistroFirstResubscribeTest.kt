@@ -18,8 +18,8 @@ import java.io.File
  * channel: the node keeps a subscription (RFed-spec-next RFed.md §4.1), and the
  * hello on each new link lists what it holds and what waits (§3.2). RfedHello
  * brings the two in step in James's order, the Distro first. The gate that ran
- * the start's pull before its re-subscription (DistroFirst) has no caller now,
- * and its tests went with it. RfedHello needs org.json and the JNI, so its order
+ * the start's pull before its re-subscription (DistroFirst) is gone, and its
+ * tests went with it. RfedHello needs org.json and the JNI, so its order
  * is pinned on its source.
  */
 class DistroFirstResubscribeTest {
