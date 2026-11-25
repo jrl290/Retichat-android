@@ -6,6 +6,7 @@ import android.os.Looper
 import android.util.Log
 import android.widget.Toast
 import com.newendian.retichat.RetichatApp
+import com.newendian.retichat.bridge.RetichatBridge
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -749,6 +750,7 @@ object RfedBackup {
      * one before is dropped (RfedPropagationCarrier.oweFetch).
      */
     private fun publishState(context: Context) {
+        watchAnnounces(context)
         val backup = backup(context)
         val now = nodeInUse(context)
         val before = lastInUse
@@ -756,6 +758,24 @@ object RfedBackup {
         if (before != null && before != now) RfedPropagationCarrier.dropOwedFetch()
         val inUse = backup?.takeIf { now == it }
         _state.value = State(inUse = inUse, automatic = UserPreferences.getRfedBackupAuto(context).ifEmpty { null })
+    }
+
+    /**
+     * Home's rfed.link announce, and the backup's, pass the app's drop of
+     * announces (UserPreferences drop_announces; Transport's watchlist):
+     * home's is the event on which the app links home again while the backup
+     * serves ([onNodeHeard]; plan §7, "each time it hears the home node's
+     * announce"). Without it a phone that drops announces never hears that
+     * home is back, and stays on the backup until its next start or wake, as
+     * the M5's emulator showed. Called at each start and each change of the
+     * backup's state; watching an address twice changes nothing. The iOS app
+     * has the same (RfedBackup.watchAnnounces).
+     */
+    private fun watchAnnounces(context: Context) {
+        for (node in listOfNotNull(home(context), backup(context))) {
+            val link = RfedLink.destHash(node) ?: continue
+            runCatching { RetichatBridge.watchAnnounce(link) }
+        }
     }
 }
 

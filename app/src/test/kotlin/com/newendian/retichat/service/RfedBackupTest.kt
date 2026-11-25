@@ -637,4 +637,19 @@ class RfedBackupTest {
         assertFalse(stop.contains("UserPreferences.set"))
         assertTrue(src("service/StackRuntime.kt").contains("RfedLink.reset()\n        RfedBackup.onStackStopped()"))
     }
+
+    @Test
+    fun homesAndTheBackupsLinkAnnouncesPassTheDropOfAnnounces() {
+        // The M5's emulator, 2026-11-25: home's rfed.link announce was dropped with the
+        // rest (drop_announces), so with home back the app stayed on the backup until its
+        // next start or wake. Home's announce is the event that links home again (plan §7).
+        val backup = src("service/RfedBackup.kt")
+        assertTrue(member(backup, "private fun publishState(").contains("watchAnnounces(context)"))
+        val watch = member(backup, "private fun watchAnnounces(")
+        assertTrue(watch.contains("home(context)") && watch.contains("backup(context)"))
+        assertTrue(watch.contains("RfedLink.destHash(node)") && watch.contains("RetichatBridge.watchAnnounce(link)"))
+        // And home's announce, heard while the backup is activated, links home.
+        val heard = member(backup, "private fun onNodeHeard(")
+        assertTrue(heard.contains("node == home && activated(app)") && heard.contains("RfedLink.ensure(app, home)"))
+    }
 }
