@@ -40,10 +40,19 @@ class PropagationJniContractTest {
         )) assertTrue(name, name in externals)
         // Kotlin declares each with the parameter types the Rust symbol takes.
         assertTrue(bridge.contains("private external fun nativeDistroSeal(distroHandle: Long, packed: ByteArray): ByteArray?"))
-        assertTrue(bridge.contains("distroPublicKey: ByteArray, sealed: ByteArray, sig: ByteArray, withClaim: Boolean, node: ByteArray,"))
+        // A sealed upload, and one received direct, carry no proof: no signature, no claim flag (APPS-NEW-PROTOCOL-PLAN.md §3).
+        assertTrue(bridge.contains(
+            "private external fun nativePropagationBuildSealedUpload(\n        distroPublicKey: ByteArray, sealed: ByteArray, node: ByteArray,\n    ): ByteArray?"))
+        assertTrue(bridge.contains(
+            "private external fun nativePropagationBuildDirectUpload(\n" +
+                "        distroPublicKey: ByteArray, sealed: ByteArray, stamp: ByteArray, node: ByteArray,\n    ): ByteArray?"))
         assertTrue(bridge.contains("private external fun nativeInterfaceUpEdges(): Long"))
-        val sealedBuild = rust.substring(rust.indexOf("fn Java_com_newendian_retichat_bridge_RetichatBridge_nativePropagationBuildSealedUpload("))
-        assertTrue(sealedBuild.substring(0, sealedBuild.indexOf(") -> jbyteArray")).contains("with_claim: jboolean,"))
+        assertTrue(rust.contains(
+            "fn Java_com_newendian_retichat_bridge_RetichatBridge_nativePropagationBuildSealedUpload(\n    env: JNIEnv,\n    _class: JClass,\n" +
+                "    distro_public_key: JByteArray,\n    sealed: JByteArray,\n    node: JByteArray,\n) -> jbyteArray"))
+        assertTrue(rust.contains(
+            "fn Java_com_newendian_retichat_bridge_RetichatBridge_nativePropagationBuildDirectUpload(\n    env: JNIEnv,\n    _class: JClass,\n" +
+                "    distro_public_key: JByteArray,\n    sealed: JByteArray,\n    stamp: JByteArray,\n    node: JByteArray,\n) -> jbyteArray"))
         assertTrue(rust.contains("fn Java_com_newendian_retichat_bridge_RetichatBridge_nativeInterfaceUpEdges(\n    _env: JNIEnv,\n    _class: JClass,\n) -> jlong"))
         assertTrue(bridge.contains(
             "private external fun nativeMessageSetDistroGroupSync(handle: Long, syncJson: String, dHex: String, deviceHex: String): Int"))

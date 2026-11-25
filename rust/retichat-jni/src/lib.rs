@@ -2736,50 +2736,29 @@ pub extern "system" fn Java_com_newendian_retichat_bridge_RetichatBridge_nativeD
 }
 
 /// `RetichatBridge.nativePropagationBuildSealedUpload(distroPublicKey: ByteArray,
-/// sealed: ByteArray, sig: ByteArray, withClaim: Boolean, node: ByteArray): ByteArray?`
+/// sealed: ByteArray, node: ByteArray): ByteArray?`
 ///
 /// One upload of a sealed entry (DISTRO-SYNC-PROOF-DESIGN.md §5.2): the stored
 /// `sealed` bytes, never encrypted again, with a PN stamp mined over
 /// `SHA-256(sealed)` for the node's stamp cost (read from its announce as
 /// `nativePropagationBuildUpload` reads it; unknown is an error, and the node's
-/// path is requested), and the claim `[id, distroPublicKey, sig]` as the third
-/// element only when `withClaim` (Kotlin's gate: `node` is the RFed node's own
-/// `lxmf.propagation`, §5.4). A claim RFed would refuse is left out and said as
-/// an error; the message still goes. Blocks while the stamp is mined: call it
-/// off the main thread. Null with `nativeLastError` when it cannot be built,
-/// with nothing sent.
+/// path is requested), in LXMF's two-element envelope for any node. No proof:
+/// the entry's sync signature stays with it, unsent (APPS-NEW-PROTOCOL-PLAN.md
+/// §3). Blocks while the stamp is mined: call it off the main thread. Null with
+/// `nativeLastError` when it cannot be built, with nothing sent.
 #[no_mangle]
 pub extern "system" fn Java_com_newendian_retichat_bridge_RetichatBridge_nativePropagationBuildSealedUpload(
     env: JNIEnv,
     _class: JClass,
     distro_public_key: JByteArray,
     sealed: JByteArray,
-    sig: JByteArray,
-    with_claim: jboolean,
     node: JByteArray,
 ) -> jbyteArray {
     let key = jbytes_to_vec(&env, &distro_public_key);
     let sealed = jbytes_to_vec(&env, &sealed);
-    let sig = jbytes_to_vec(&env, &sig);
     let node = jbytes_to_vec(&env, &node);
     let Some(cost) = node_stamp_cost_or_ask(&node) else { return std::ptr::null_mut() };
-    let built = distro_outbox::build_sealed_upload(&key, &sealed, &sig, with_claim != 0, cost).map(|built| {
-        if let Some(why) = &built.claim_refused {
-            // Never silent: the upload goes without the proof, so its devices are woken as before.
-            reticulum_rust::log(
-                format!(
-                    "[distro-sync] the stored sync claim for {} is not one RFed would accept ({why}): \
-                     the upload goes without it, and wakes the distro's devices as before",
-                    reticulum_rust::hexrep(&sealed[..16.min(sealed.len())], false),
-                ),
-                reticulum_rust::LOG_ERROR,
-                false,
-                false,
-            );
-        }
-        built.upload
-    });
-    bytes_or_null(&env, built)
+    bytes_or_null(&env, distro_outbox::build_sealed_upload(&key, &sealed, cost))
 }
 
 /// `RetichatBridge.nativePropagationLink(node: ByteArray): ByteArray?`
@@ -3615,14 +3594,14 @@ pub extern "system" fn Java_com_newendian_retichat_bridge_RetichatBridge_nativeD
 }
 
 /// `RetichatBridge.nativePropagationBuildDirectUpload(distroPublicKey: ByteArray,
-/// sealed: ByteArray, stamp: ByteArray, sig: ByteArray, withClaim: Boolean, node: ByteArray): ByteArray?`
+/// sealed: ByteArray, stamp: ByteArray, node: ByteArray): ByteArray?`
 ///
 /// One upload of a message received direct (RFed SPEC §17.15): the sealed bytes
 /// and the sender's stamp unchanged while it meets the node's cost (read from
 /// its announce as `nativePropagationBuildSealedUpload` reads it), a new stamp
-/// when the cost has risen above it, and the claim only when `withClaim`. Blocks
-/// while a stamp is mined: off the main thread. Null with `nativeLastError` when
-/// it cannot be built, with nothing sent.
+/// when the cost has risen above it, in LXMF's two-element envelope with no
+/// proof. Blocks while a stamp is mined: off the main thread. Null with
+/// `nativeLastError` when it cannot be built, with nothing sent.
 #[no_mangle]
 pub extern "system" fn Java_com_newendian_retichat_bridge_RetichatBridge_nativePropagationBuildDirectUpload(
     env: JNIEnv,
@@ -3630,33 +3609,14 @@ pub extern "system" fn Java_com_newendian_retichat_bridge_RetichatBridge_nativeP
     distro_public_key: JByteArray,
     sealed: JByteArray,
     stamp: JByteArray,
-    sig: JByteArray,
-    with_claim: jboolean,
     node: JByteArray,
 ) -> jbyteArray {
     let key = jbytes_to_vec(&env, &distro_public_key);
     let sealed = jbytes_to_vec(&env, &sealed);
     let stamp = jbytes_to_vec(&env, &stamp);
-    let sig = jbytes_to_vec(&env, &sig);
     let node = jbytes_to_vec(&env, &node);
     let Some(cost) = node_stamp_cost_or_ask(&node) else { return std::ptr::null_mut() };
-    let built = distro_outbox::build_direct_upload(&key, &sealed, &stamp, &sig, with_claim != 0, cost).map(|built| {
-        if let Some(why) = &built.claim_refused {
-            // Never silent: the upload goes without the proof, so its devices are woken as before.
-            reticulum_rust::log(
-                format!(
-                    "[distro-direct] the sync claim for the message received direct {} is not one RFed would accept ({why}): \
-                     the upload goes without it, and wakes the distro's devices as before",
-                    reticulum_rust::hexrep(&sealed[..16.min(sealed.len())], false),
-                ),
-                reticulum_rust::LOG_ERROR,
-                false,
-                false,
-            );
-        }
-        built.upload
-    });
-    bytes_or_null(&env, built)
+    bytes_or_null(&env, distro_outbox::build_direct_upload(&key, &sealed, &stamp, cost))
 }
 
 /// `RetichatBridge.nativeDistroDirectCopy(handle: Long, node: ByteArray): ByteArray?`

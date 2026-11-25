@@ -84,9 +84,12 @@ import kotlinx.coroutines.launch
  * Each entry owed since the distro sync proof (RFed SPEC §17.13) is also
  * sealed once, when it is owed: the message encrypted to D and signed by D
  * ([OwedEntry.sealed], [OwedEntry.syncSig]), kept in the same write. Every
- * upload of it carries those bytes, and the proof only to the RFed node's own
- * `lxmf.propagation` ([SyncProofGate]); RFed then stores it and delivers it to
- * the distro's devices without waking them.
+ * upload of it carries the sealed bytes ([SyncProofGate]): on the RFed node's
+ * rfed.link a Distro Sync message (RFed-spec-next RFed.md §5.5), which the node
+ * hands to the distro's other devices without waking them, and otherwise
+ * LXMF's two-element envelope, to any node. The signature is kept with the
+ * entry, but no upload sends it: the new protocol has no Distro Sync proof in
+ * an upload (APPS-NEW-PROTOCOL-PLAN.md §3).
  *
  * At most one upload of an entry is in flight at a time: while one has left and
  * is not decided, no flush uploads it, on its link or on a newer one.
@@ -124,7 +127,10 @@ enum class OwedKind { CHANNEL, SENT, GROUP, DIRECT }
  * Both or neither: an entry owed before the proof, or one that could not be
  * sealed, has neither, and is built the legacy way and wakes the distro's
  * devices once ([SyncProofGate]). A sent-copy keeps its proof after the device
- * gives its distro up, as it keeps its key.
+ * gives its distro up, as it keeps its key. [syncSig] is stored, and still
+ * required beside [sealed], but it is no longer sent: it went in the claim
+ * an upload carried as its third element, which the new protocol drops
+ * (APPS-NEW-PROTOCOL-PLAN.md §3).
  *
  * A message received direct (§17.15, [OwedKind.DIRECT]) has no [packed] of its
  * own (an empty array): it is the sender's [sealed] message, with the sender's
@@ -243,35 +249,29 @@ interface PropagationPort {
 }
 
 /**
- * Which upload an owed entry is built as, for a node (DISTRO-SYNC-PROOF-DESIGN.md
- * §5.2, §5.4). Pure, so the JVM tests pin it; the runtime's port builds what it
- * says.
+ * Which upload an owed entry is built as (DISTRO-SYNC-PROOF-DESIGN.md §5.2).
+ * Pure, so the JVM tests pin it; the runtime's port builds what it says.
  */
 object SyncProofGate {
     sealed class Build {
         /** Owed before the proof, or not sealed: encrypted anew and stamped, two elements, no proof. */
         object Legacy : Build()
 
-        /** The stored sealed bytes with a new stamp; the claim as the third element only when [withClaim]. */
-        data class Sealed(val withClaim: Boolean) : Build()
+        /** The stored sealed bytes with a new stamp: two elements, no proof. */
+        object Sealed : Build()
     }
 
     /**
-     * How [entry] is built for the propagation node [nodeHex]. A sealed entry
-     * carries its claim only when the node is the RFed node's own
-     * `lxmf.propagation`, [rfedDerivedHex] (`Destination.hash(<configured RFed
-     * identity>, "lxmf", "propagation")`, [PropagationSync.rfedDerivedPropagationHash]).
-     * Any override (an RFed override, a manual hash) gets LXMF's two-element
-     * envelope: LXMF's own Resource handler drops any other (LXMRouter.py:2258).
-     * Nothing else decides it: not the distro this device holds now, since a
-     * sent-copy owed to a distro the device gave up still carries its proof
-     * (DESIGN_PRINCIPLES §3, its sent-copies are still owed).
+     * How [entry] is built: sealed when it has its sealed bytes and signature,
+     * else the legacy way. The same for every node: no upload carries the
+     * proof, so without the RFed carrier each is LXMF's two-element envelope,
+     * the only one a stock `lxmf.propagation` keeps (it drops any other while
+     * the transfer is still proved). Nothing else decides it: not the distro
+     * this device holds now, since a sent-copy owed to a distro the device
+     * gave up is still sealed (DESIGN_PRINCIPLES §3, its sent-copies are still
+     * owed).
      */
-    fun buildFor(entry: OwedEntry, nodeHex: String, rfedDerivedHex: String?): Build {
-        if (!entry.isSealed) return Build.Legacy
-        val derived = rfedDerivedHex?.trim()?.lowercase()?.takeIf { it.length == 32 }
-        return Build.Sealed(withClaim = derived != null && nodeHex.trim().lowercase() == derived)
-    }
+    fun buildFor(entry: OwedEntry): Build = if (entry.isSealed) Build.Sealed else Build.Legacy
 }
 
 interface OutboxLog {

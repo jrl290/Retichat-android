@@ -78,8 +78,10 @@ import java.util.concurrent.atomic.AtomicBoolean
  * §7): each message owed is sealed once, right after it is packed, with the
  * same distro handle that signed it ([RetichatBridge.distroSeal]), and kept
  * with the entry in the write that owes it. The port builds a sealed entry
- * from those bytes, with the claim only for the RFed node's own
- * `lxmf.propagation` ([SyncProofGate]).
+ * from those bytes ([SyncProofGate]): a Distro Sync message on the RFed
+ * node's rfed.link (RFed-spec-next RFed.md §5.5), else LXMF's two-element
+ * envelope, to any node. The signature is kept with the entry but no upload
+ * sends it (APPS-NEW-PROTOCOL-PLAN.md §3).
  */
 object DistroOutboxRuntime {
     private const val TAG = "DistroOutbox"
@@ -489,14 +491,14 @@ object DistroOutboxRuntime {
         }
 
         /**
-         * A sealed entry is built from its stored bytes, with the claim only for
-         * the RFed node's own lxmf.propagation ([SyncProofGate]); a legacy entry
-         * (owed before the proof, or not sealed) the way it always was.
+         * A sealed entry is built from its stored bytes ([SyncProofGate]), with
+         * no proof for any node; a legacy entry (owed before the proof, or not
+         * sealed) the way it always was.
          */
         override suspend fun build(entry: OwedEntry): ByteArray = withContext(Dispatchers.IO) {
             val node = node() ?: throw IllegalStateException("no propagation node is configured")
             val key = DistroCodec.hexToBytes(entry.distroKey) ?: throw IllegalStateException("the distro's key is not hex")
-            val how = SyncProofGate.buildFor(entry, node.toHex(), PropagationSync.rfedDerivedPropagationHash(context))
+            val how = SyncProofGate.buildFor(entry)
             // On the RFed node's link a sealed entry is a Distro Sync message
             // (RFed-spec-next RFed.md §5.5): the mark, the message as LXMF would
             // upload it (its Distro Address, then its encrypted part: the
@@ -516,12 +518,12 @@ object DistroOutboxRuntime {
                 // stamp, which a new one replaces only when the node's cost has risen above it.
                 val sealed = entry.sealed ?: throw IllegalStateException("a message received direct is kept with its sealed bytes")
                 val stamp = entry.stamp ?: throw IllegalStateException("a message received direct is kept with the sender's stamp")
-                val sig = entry.syncSig ?: throw IllegalStateException("a message received direct is kept with its sync signature")
-                RetichatBridge.propagationBuildDirectUpload(key, sealed, stamp, sig, how is SyncProofGate.Build.Sealed && how.withClaim, node)
+                // Its sync signature is kept with it too, though no upload sends it any more.
+                if (entry.syncSig == null) throw IllegalStateException("a message received direct is kept with its sync signature")
+                RetichatBridge.propagationBuildDirectUpload(key, sealed, stamp, node)
             } else when (how) {
                 SyncProofGate.Build.Legacy -> RetichatBridge.propagationBuildUpload(key, entry.packed, node)
-                is SyncProofGate.Build.Sealed ->
-                    RetichatBridge.propagationBuildSealedUpload(key, entry.sealed!!, entry.syncSig!!, how.withClaim, node)
+                SyncProofGate.Build.Sealed -> RetichatBridge.propagationBuildSealedUpload(key, entry.sealed!!, node)
             }
             built ?: throw IllegalStateException(RetichatBridge.lastError() ?: "the upload could not be built")
         }

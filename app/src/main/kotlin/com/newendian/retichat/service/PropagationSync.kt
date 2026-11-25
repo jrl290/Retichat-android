@@ -145,10 +145,7 @@ object PropagationSync {
      * identity is configured. The node in use is home, or the backup while it
      * is activated (RFed-spec-next RFed.md §7.3: LXMF goes there too).
      * [resolvePropagationOverride]'s last branch, used when no override is
-     * set; on its own it is the distro sync proof's gate
-     * (DISTRO-SYNC-PROOF-DESIGN.md §5.4, [SyncProofGate]): an owed upload
-     * carries its claim only to this node, never to an override, whose LXMF
-     * would drop a three-element envelope.
+     * set.
      */
     fun rfedDerivedPropagationHash(context: Context): String? {
         val rfedId = RfedBackup.nodeInUse(context)

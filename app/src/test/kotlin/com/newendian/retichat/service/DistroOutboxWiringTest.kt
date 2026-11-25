@@ -239,12 +239,16 @@ class DistroOutboxWiringTest {
     }
 
     @Test
-    fun thePortBuildsWhatTheGateSaysAndTheGateIsTheRfedNodesOwnPropagationHash() {
+    fun thePortBuildsWhatTheGateSaysWithNoProofAndTheRfedNodesOwnHashIsTheLastBranch() {
         val build = body(runtime, "override suspend fun build(entry: OwedEntry): ByteArray", "override fun upEdgeMark(): UpEdgeMark")
-        assertTrue(build.contains("SyncProofGate.buildFor(entry, node.toHex(), PropagationSync.rfedDerivedPropagationHash(context))"))
-        // A legacy entry: the old builder. A sealed one: its stored bytes, with the claim only as the gate says.
+        // Sealed or legacy, the same for every node: the RFed node's own propagation hash decides nothing here.
+        assertTrue(build.contains("val how = SyncProofGate.buildFor(entry)"))
+        assertFalse(build.contains("rfedDerivedPropagationHash"))
+        // A legacy entry: the old builder. A sealed one: its stored bytes, and never its signature
+        // (APPS-NEW-PROTOCOL-PLAN.md §3); a message received direct likewise.
         assertTrue(build.contains("SyncProofGate.Build.Legacy -> RetichatBridge.propagationBuildUpload(key, entry.packed, node)"))
-        assertTrue(build.contains("RetichatBridge.propagationBuildSealedUpload(key, entry.sealed!!, entry.syncSig!!, how.withClaim, node)"))
+        assertTrue(build.contains("SyncProofGate.Build.Sealed -> RetichatBridge.propagationBuildSealedUpload(key, entry.sealed!!, node)"))
+        assertTrue(build.contains("RetichatBridge.propagationBuildDirectUpload(key, sealed, stamp, node)"))
         assertEquals(1, Regex("propagationBuildSealedUpload\\(").findAll(runtime).count())
         assertEquals(1, Regex("propagationBuildUpload\\(").findAll(runtime).count())
         // The derived hash is the branch of resolvePropagationOverride used when no override is set, and nothing more.

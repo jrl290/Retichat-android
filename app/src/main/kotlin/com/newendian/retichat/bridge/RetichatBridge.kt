@@ -891,15 +891,14 @@ object RetichatBridge {
 
     /**
      * One upload of a sealed entry for the node [node]: the stored [sealed]
-     * bytes, never encrypted again, stamped anew for the node's cost, with the
-     * claim `[id, distroPublicKey, syncSig]` only when [withClaim] (the node is
-     * the RFed node's own lxmf.propagation: [com.newendian.retichat.service.SyncProofGate]).
+     * bytes, never encrypted again, stamped anew for the node's cost, in
+     * LXMF's two-element envelope for any node. No proof: the entry's sync
+     * signature stays with it, unsent ([com.newendian.retichat.service.SyncProofGate]).
      * Blocks while the stamp is mined: off the main thread. Null with
      * [lastError] when it cannot be built; nothing has left.
      */
-    fun propagationBuildSealedUpload(
-        distroPublicKey: ByteArray, sealed: ByteArray, syncSig: ByteArray, withClaim: Boolean, node: ByteArray,
-    ): ByteArray? = nativePropagationBuildSealedUpload(distroPublicKey, sealed, syncSig, withClaim, node)
+    fun propagationBuildSealedUpload(distroPublicKey: ByteArray, sealed: ByteArray, node: ByteArray): ByteArray? =
+        nativePropagationBuildSealedUpload(distroPublicKey, sealed, node)
 
     // ---- Offline use of a distro address (RFed SPEC §17.15) ----
 
@@ -948,13 +947,12 @@ object RetichatBridge {
     /**
      * One upload of a message received direct, for the node [node]: [sealed]
      * and the sender's [stamp] unchanged while it meets the node's cost (a new
-     * stamp when the cost has risen above it), and the claim only when
-     * [withClaim]. Blocks while a stamp is mined: off the main thread. Null
+     * stamp when the cost has risen above it), in LXMF's two-element envelope,
+     * with no proof. Blocks while a stamp is mined: off the main thread. Null
      * with [lastError]; nothing has left.
      */
-    fun propagationBuildDirectUpload(
-        distroPublicKey: ByteArray, sealed: ByteArray, stamp: ByteArray, syncSig: ByteArray, withClaim: Boolean, node: ByteArray,
-    ): ByteArray? = nativePropagationBuildDirectUpload(distroPublicKey, sealed, stamp, syncSig, withClaim, node)
+    fun propagationBuildDirectUpload(distroPublicKey: ByteArray, sealed: ByteArray, stamp: ByteArray, node: ByteArray): ByteArray? =
+        nativePropagationBuildDirectUpload(distroPublicKey, sealed, stamp, node)
 
     /**
      * A sender's copy of the outbound message [handle], a message to a distro
@@ -1086,7 +1084,7 @@ object RetichatBridge {
     private external fun nativePropagationBuildUpload(distroPublicKey: ByteArray, packed: ByteArray, node: ByteArray): ByteArray?
     private external fun nativeDistroSeal(distroHandle: Long, packed: ByteArray): ByteArray?
     private external fun nativePropagationBuildSealedUpload(
-        distroPublicKey: ByteArray, sealed: ByteArray, sig: ByteArray, withClaim: Boolean, node: ByteArray,
+        distroPublicKey: ByteArray, sealed: ByteArray, node: ByteArray,
     ): ByteArray?
     private external fun nativeDistroDirectRegister(callback: DistroDirectCallback): Int
     private external fun nativeDistroDirectUnregister(): Int
@@ -1097,7 +1095,7 @@ object RetichatBridge {
     private external fun nativeDistroDirectAnnounce(offline: ByteArray, interfaces: Array<String>): Int
     private external fun nativeDistroDirectSign(distroHandle: Long, sealed: ByteArray): ByteArray?
     private external fun nativePropagationBuildDirectUpload(
-        distroPublicKey: ByteArray, sealed: ByteArray, stamp: ByteArray, sig: ByteArray, withClaim: Boolean, node: ByteArray,
+        distroPublicKey: ByteArray, sealed: ByteArray, stamp: ByteArray, node: ByteArray,
     ): ByteArray?
     private external fun nativeDistroDirectCopy(handle: Long, node: ByteArray): ByteArray?
     private external fun nativeDistroDirectSend(distro: ByteArray, random: String, copy: ByteArray, callback: DistroDirectSendCallback): Int

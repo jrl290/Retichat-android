@@ -1422,8 +1422,8 @@ class DistroOutboxTest {
     // DESIGN_PRINCIPLES §3, James 2026-10-06, and for a Resource 2026-10-10: a Resource upload whose first
     // advertisement no interface could carry never left the device. The stack cancels it there and keeps the
     // link (rust/retichat-jni nativePropagationUpload; PropagationJniContractTest pins that no teardown comes
-    // with it) and tells onNeverLeft. Every proven upload is a Resource (its claim puts it over the link MDU),
-    // so the 2026-10-06 short drop now happens to Resources.
+    // with it) and tells onNeverLeft. An upload over the link MDU is a Resource, so the 2026-10-06 short drop
+    // happens to Resources too.
 
     /** The owed [entry] went as a Resource on L1, which the stack then found never left. */
     private suspend fun resourceNeverLeft(rig: Rig, entry: OwedEntry): Sent {
@@ -1604,9 +1604,6 @@ class DistroOutboxTest {
 
     // ---- Stage 1: the distro sync proof (RFed SPEC §17.13; DISTRO-SYNC-PROOF-DESIGN.md §5, §13.1) ----
 
-    private val rfedNode = "a1".repeat(16)
-    private val overrideNode = "b2".repeat(16)
-
     private fun sealed(entry: OwedEntry, tag: Int = 1) = OwedEntry(
         id = entry.id, kind = entry.kind, distro = entry.distro, distroKey = entry.distroKey, msgHash = entry.msgHash,
         packed = entry.packed, label = entry.label, op = entry.op, name = entry.name, atMs = entry.atMs, toHex = entry.toHex,
@@ -1638,7 +1635,7 @@ class DistroOutboxTest {
     }
 
     @Test
-    fun afterTheDistroIsForgottenASentCopyStillBuildsWithItsClaim() = run { rig ->
+    fun afterTheDistroIsForgottenASentCopyStillBuildsFromItsSealedBytes() = run { rig ->
         val copy = sealed(sentCopy("copy"))
         val join = sealed(channel("join", "public.x", "join"), tag = 2)
         rig.outbox.owe(copy)
@@ -1653,32 +1650,15 @@ class DistroOutboxTest {
         assertEquals(copy, built)
         assertTrue(built.sealed!!.contentEquals(copy.sealed))
         assertTrue(built.syncSig!!.contentEquals(copy.syncSig))
-        // Its proof does not depend on the distro held now: for the RFed node it carries the claim.
-        assertEquals(SyncProofGate.Build.Sealed(withClaim = true), SyncProofGate.buildFor(built, rfedNode, rfedNode))
+        // It is built from its sealed bytes whatever distro is held now.
+        assertEquals(SyncProofGate.Build.Sealed, SyncProofGate.buildFor(built))
     }
 
     @Test
-    fun theClaimGoesOnlyToTheRfedNodesOwnPropagationDestination() {
-        val copy = sealed(sentCopy("copy"))
-        assertEquals(SyncProofGate.Build.Sealed(withClaim = true), SyncProofGate.buildFor(copy, rfedNode, rfedNode))
-        assertEquals(SyncProofGate.Build.Sealed(withClaim = true), SyncProofGate.buildFor(copy, rfedNode.uppercase(), " $rfedNode "))
-        // An override (an RFed override or a manual hash): LXMF's two-element envelope, the same sealed bytes.
-        assertEquals(SyncProofGate.Build.Sealed(withClaim = false), SyncProofGate.buildFor(copy, overrideNode, rfedNode))
-        // No RFed node configured, or one that is not a hash: no claim.
-        assertEquals(SyncProofGate.Build.Sealed(withClaim = false), SyncProofGate.buildFor(copy, rfedNode, null))
-        assertEquals(SyncProofGate.Build.Sealed(withClaim = false), SyncProofGate.buildFor(copy, "", ""))
-        assertEquals(SyncProofGate.Build.Sealed(withClaim = false), SyncProofGate.buildFor(copy, "a1", "a1"))
-        // A membership message the same way (James, 2026-10-10: both kinds carry the proof).
-        assertEquals(SyncProofGate.Build.Sealed(withClaim = true), SyncProofGate.buildFor(sealed(channel("leave", "public.x", "l")), rfedNode, rfedNode))
-    }
-
-    @Test
-    fun aLegacyEntryUsesTheOldBuilderForEveryNode() {
+    fun aLegacyEntryUsesTheOldBuilder() {
         val legacy = sentCopy("copy")
         assertFalse(legacy.isSealed)
-        for (node in listOf(rfedNode, overrideNode)) {
-            assertEquals(SyncProofGate.Build.Legacy, SyncProofGate.buildFor(legacy, node, rfedNode))
-        }
+        assertEquals(SyncProofGate.Build.Legacy, SyncProofGate.buildFor(legacy))
         // One of the two alone is no proof.
         val half = OwedEntry(
             id = legacy.id, kind = legacy.kind, distro = legacy.distro, distroKey = legacy.distroKey,
@@ -1686,7 +1666,7 @@ class DistroOutboxTest {
             sealed = ByteArray(40),
         )
         assertFalse(half.isSealed)
-        assertEquals(SyncProofGate.Build.Legacy, SyncProofGate.buildFor(half, rfedNode, rfedNode))
+        assertEquals(SyncProofGate.Build.Legacy, SyncProofGate.buildFor(half))
     }
 
     @Test
