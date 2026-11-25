@@ -113,6 +113,7 @@ class RfedBackupTest {
             "node == home(app) ->",
             "node in refused ->",
             "UserPreferences.setRfedBackupAuto(app, node)",
+            "UserPreferences.setRfedBackupBrought(app, null)",
             "inStep(app, \"home named the backup node\")",
         ))
         // Its path response comes through app-links' on_node_heard, bound like on_propagation_heard.

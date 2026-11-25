@@ -686,6 +686,8 @@ object RfedBackup {
             return
         }
         UserPreferences.setRfedBackupAuto(app, node)
+        // Brought in step at once, whatever was brought there before (it may have forgotten this device).
+        UserPreferences.setRfedBackupBrought(app, null)
         val hops = if (heard.isNull("hops")) "no path held" else "${heard.optInt("hops")} hop(s)"
         Log.i(TAG, "the backup node home named: ${node.take(8)} (${heard.optString("name")}), $hops")
         publishState(app)
