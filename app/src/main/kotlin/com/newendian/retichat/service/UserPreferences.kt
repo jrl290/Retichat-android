@@ -18,10 +18,12 @@ object UserPreferences {
      * The RFed node the app uses unless Settings names another (shown there
      * explicitly), the one place the app takes it from. A node of
      * RFed-spec-next's version 3 (James, 2026-11-24: "Yes, default to a new
-     * node beside today's"): until that node runs beside today's on the NAS,
-     * the private test network's node stands in. The iOS app has the same.
+     * node beside today's"): that node, running beside today's on the NAS
+     * since 2026-11-27. Until then the private test network's node
+     * (555b6730...) stood in, and the test rigs still give their node that
+     * identity. The iOS app has the same.
      */
-    const val DEFAULT_RFED_NODE_IDENTITY_HASH = "555b67301ca172f552768afb8c854654"
+    const val DEFAULT_RFED_NODE_IDENTITY_HASH = "832d63a2f55608637f96c934497417fb"
 
     /** Today's default node, of the old version: the node a device that moves from today's app tells once to forget it. */
     const val TODAYS_DEFAULT_RFED_NODE_IDENTITY_HASH = "7e5ff856dc2aa0fbc9fc8831b62d2834"
