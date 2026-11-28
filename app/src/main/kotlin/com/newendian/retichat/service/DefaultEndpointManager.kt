@@ -3,8 +3,10 @@ package com.newendian.retichat.service
 import android.content.Context
 import android.util.Log
 import com.newendian.retichat.data.db.entity.InterfaceConfigEntity
+import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.URL
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -17,6 +19,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
@@ -35,6 +38,17 @@ import kotlinx.coroutines.withTimeoutOrNull
  * that answers is taken off the list. A start where none answers (offline)
  * marks none. Skipped backbones are tested only when the others can't make
  * up three. Same on iOS (DefaultEndpointManager.swift).
+ *
+ * The gateway's servers come first (James, 2026-11-28: "The gateway's
+ * list"). retichat.com lists the public servers the house gateway is
+ * connected to ([GATEWAY_SERVERS_URL], Reticulum-post GatewayServers): a
+ * phone on one of them reaches our node through the gateway in one step,
+ * where a route through some other server can go stale. The list is fetched
+ * while the seven are tested; its servers are tested when it comes, those
+ * that answer are taken first, and the rest as before. The list and its
+ * tests are given until [PROBE_TIMEOUT_MS] after the start; the skip list is
+ * for the seven only. With no list (retichat.com unreachable, or none), the
+ * pick is as before.
  */
 object DefaultEndpointManager {
 
@@ -64,6 +78,12 @@ object DefaultEndpointManager {
      */
     const val SKIP_MS = 24 * 60 * 60 * 1000L
 
+    /** The servers the house gateway is connected to, for every Retichat to connect to first. */
+    const val GATEWAY_SERVERS_URL = "https://retichat.com/reticulum/v1/servers"
+
+    /** More than the gateway holds (it holds two), as retichat.com allows. */
+    const val MAX_LISTED = 8
+
     /** User-facing label for the invisible fallback backbone pool. */
     const val DEFAULT_NAME = "Default Public Endpoints"
 
@@ -87,6 +107,7 @@ object DefaultEndpointManager {
         val now = System.currentTimeMillis()
         val failedAt = decodeSkipList(UserPreferences.backboneSkipList(context))
         val skipped = ENDPOINTS.filter { isSkipped(failedAt, it, now) }
+        var gateway: List<Pair<String, Int>>? = null
         val picked = pick(
             order = ENDPOINTS.shuffled(),
             failedAt = failedAt,
@@ -100,13 +121,21 @@ object DefaultEndpointManager {
                     Log.i(TAG, "Skipped for 24 h after a failed test: ${next.keys.sorted().ifEmpty { listOf("none") }.joinToString()}")
                 }
             },
+            listed = { withContext(Dispatchers.IO) { fetchGatewayServers() }.also { gateway = it } },
         )
         Log.i(
             TAG,
             "Picked ${picked.joinToString { key(it) }} in ${System.currentTimeMillis() - now} ms" +
+                "; the gateway's: ${gateway?.joinToString { key(it) }?.ifEmpty { "none" } ?: "no answer"}" +
                 if (skipped.isEmpty()) "" else "; skipped (failed before): ${skipped.joinToString { key(it) }}",
         )
         return picked
+    }
+
+    /** What [pick] waits on: a test's answer, or the gateway's list. */
+    private sealed interface PickEvent {
+        data class Tested(val endpoint: Pair<String, Int>, val ok: Boolean) : PickEvent
+        data class Listed(val servers: List<Pair<String, Int>>) : PickEvent
     }
 
     /**
@@ -117,6 +146,12 @@ object DefaultEndpointManager {
      * last, so the stack has backbones to reconnect to once the network is
      * back. Tests still running carry on in [background]; when all are done,
      * [record] gets the updated skip list.
+     *
+     * [listed], the gateway's servers, is asked at the same time and given
+     * [timeoutMs]. Its servers are tested when it answers, skipped or not, in
+     * what is left of [timeoutMs]; those that answer come first, and the pick
+     * waits for them as long as they may. Their tests are not in the skip
+     * list, unless the seven's own test was already running.
      */
     internal suspend fun pick(
         order: List<Pair<String, Int>>,
@@ -126,43 +161,70 @@ object DefaultEndpointManager {
         background: CoroutineScope,
         probe: suspend (Pair<String, Int>) -> Boolean,
         record: (Map<String, Long>) -> Unit,
+        listed: (suspend () -> List<Pair<String, Int>>)? = null,
     ): List<Pair<String, Int>> {
+        val started = System.nanoTime()
+        val left = { (timeoutMs - (System.nanoTime() - started) / 1_000_000).coerceAtLeast(0) }
         val skipped = order.filter { isSkipped(failedAt, it, now) }
         val fresh = order.filterNot { it in skipped }
-        val outcomes = Channel<Pair<Pair<String, Int>, Boolean>>(Channel.UNLIMITED)
-        val tests = mutableListOf<Deferred<Pair<Pair<String, Int>, Boolean>>>()
-        fun test(endpoints: List<Pair<String, Int>>) {
+        val events = Channel<PickEvent>(Channel.UNLIMITED)
+        // The seven's tests at the full timeout, which the skip list is made of.
+        val counted = mutableListOf<Deferred<Pair<Pair<String, Int>, Boolean>>>()
+        val inFlight = mutableSetOf<Pair<String, Int>>()
+        val results = LinkedHashMap<Pair<String, Int>, Boolean>()
+        fun test(endpoints: List<Pair<String, Int>>, withinMs: Long, counts: Boolean) {
             for (endpoint in endpoints) {
+                if (endpoint in inFlight || endpoint in results) continue
+                inFlight += endpoint
                 val answer = CompletableDeferred<Boolean>()
                 background.launch { answer.complete(runCatching { probe(endpoint) }.getOrDefault(false)) }
-                tests += background.async {
+                val test = background.async {
                     // The connect has its own timeout; a name lookup has none.
-                    val ok = withTimeoutOrNull(timeoutMs) { answer.await() } ?: false
-                    outcomes.send(endpoint to ok)
+                    val ok = withTimeoutOrNull(withinMs) { answer.await() } ?: false
+                    events.send(PickEvent.Tested(endpoint, ok))
                     endpoint to ok
+                }
+                if (counts) counted += test
+            }
+        }
+
+        var listing = listed != null
+        var gateway: List<Pair<String, Int>> = emptyList()
+        if (listed != null) {
+            background.launch {
+                val servers = withTimeoutOrNull(timeoutMs) { runCatching { listed() }.getOrDefault(emptyList()) }
+                events.send(PickEvent.Listed(servers ?: emptyList()))
+            }
+        }
+        test(fresh, timeoutMs, counts = true)
+        var skippedTested = false
+        while (true) {
+            val answered = results.count { it.value }
+            val settled = !listing && gateway.all { it in results }
+            if (settled && answered >= FALLBACK_ENDPOINT_COUNT) break
+            if (!skippedTested && !listing && answered + inFlight.size < FALLBACK_ENDPOINT_COUNT) {
+                skippedTested = true
+                test(skipped, timeoutMs, counts = true)
+            }
+            if (inFlight.isEmpty() && !listing) break
+            when (val event = events.receive()) {
+                is PickEvent.Listed -> {
+                    listing = false
+                    gateway = event.servers
+                    test(gateway, left(), counts = false)
+                }
+                is PickEvent.Tested -> {
+                    inFlight -= event.endpoint
+                    results[event.endpoint] = event.ok
                 }
             }
         }
 
-        test(fresh)
-        var pending = fresh.size
-        var skippedTested = false
-        val answered = mutableListOf<Pair<String, Int>>()
-        while (answered.size < FALLBACK_ENDPOINT_COUNT) {
-            if (!skippedTested && answered.size + pending < FALLBACK_ENDPOINT_COUNT) {
-                skippedTested = true
-                test(skipped)
-                pending += skipped.size
-            }
-            if (pending == 0) break
-            val (endpoint, ok) = outcomes.receive()
-            pending--
-            if (ok) answered += endpoint
-        }
-
-        val all = tests.toList()
+        val all = counted.toList()
         background.launch { record(updatedSkipList(failedAt, all.awaitAll(), now)) }
-        return (answered + fresh + skipped).distinct().take(FALLBACK_ENDPOINT_COUNT)
+        val answered = results.filterValues { it }.keys.toList()
+        return (answered.filter { it in gateway } + answered.filterNot { it in gateway } + fresh + skipped)
+            .distinct().take(FALLBACK_ENDPOINT_COUNT)
     }
 
     /**
@@ -198,6 +260,60 @@ object DefaultEndpointManager {
             val at = entry.substringAfterLast('=', "").toLongOrNull() ?: return@mapNotNull null
             entry.substringBeforeLast('=') to at
         }.toMap()
+
+    /**
+     * GET /v1/servers's answer, `{"servers": [{"host": …, "port": …}, …]}`:
+     * at most [MAX_LISTED], each a plain host (letters, digits, dots,
+     * hyphens, an IPv6 address's colons) with a port, without repeats.
+     * Read by pattern, since org.json is only a stub in unit tests; anything
+     * else gives none. Same on iOS (FallbackBackbones.parseServers). Every
+     * `]` and `}` is escaped: Android's regex engine is ICU's, which refuses
+     * some that the JVM's takes as they are.
+     */
+    internal fun parseServers(json: String): List<Pair<String, Int>> {
+        val list = Regex("\"servers\"\\s*:\\s*\\[(.*)\\]", RegexOption.DOT_MATCHES_ALL).find(json)?.groupValues?.get(1)
+            ?: return emptyList()
+        return Regex("\\{([^\\{\\}]*)\\}").findAll(list).mapNotNull { entry ->
+            val fields = entry.groupValues[1]
+            val host = Regex("\"host\"\\s*:\\s*\"([^\"\\\\]*)\"").find(fields)?.groupValues?.get(1)
+            val port = Regex("\"port\"\\s*:\\s*(\\d{1,5})(?![\\d.])").find(fields)?.groupValues?.get(1)?.toIntOrNull()
+            if (host == null || port == null || port !in 1..65535 || host.length !in 1..253 ||
+                !host.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it in ".-:" }
+            ) {
+                null
+            } else {
+                host.lowercase() to port
+            }
+        }.distinct().take(MAX_LISTED).toList()
+    }
+
+    /**
+     * The gateway's servers, from retichat.com: none when the answer is not
+     * that list, and the log says why. The request carries nothing about the
+     * phone.
+     */
+    private fun fetchGatewayServers(): List<Pair<String, Int>> = runCatching {
+        val connection = URL(GATEWAY_SERVERS_URL).openConnection() as HttpURLConnection
+        connection.connectTimeout = PROBE_TIMEOUT_MS.toInt()
+        connection.readTimeout = PROBE_TIMEOUT_MS.toInt()
+        connection.useCaches = false
+        connection.setRequestProperty("Accept", "application/json")
+        try {
+            val status = connection.responseCode
+            if (status == HttpURLConnection.HTTP_OK) {
+                val text = connection.inputStream.bufferedReader().use { it.readText() }
+                parseServers(text).also { if (it.isEmpty()) Log.i(TAG, "The gateway's servers: retichat.com listed none (${text.take(120)})") }
+            } else {
+                Log.w(TAG, "The gateway's servers: retichat.com answered HTTP $status")
+                emptyList()
+            }
+        } finally {
+            connection.disconnect()
+        }
+    }.getOrElse { error ->
+        Log.w(TAG, "The gateway's servers: no answer from retichat.com (${error.javaClass.simpleName}: ${error.message})")
+        emptyList()
+    }
 
     /** Build synthetic fallback interfaces. Never persisted to Room. */
     fun fallbackInterfaceConfigs(endpoints: List<Pair<String, Int>>): List<InterfaceConfigEntity> =
