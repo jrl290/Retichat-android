@@ -13,6 +13,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 /**
@@ -98,6 +99,18 @@ object RfedLink {
     }
 
     private val helloWaits = mutableMapOf<String, MutableList<HelloWait>>()
+
+    /** A request unanswered on home's link links home again, once ([HomeRelink], [unanswered]). */
+    private val relink = HomeRelink()
+
+    /**
+     * Held while a relink looks for a hello waiting at home and closes the
+     * link ([unanswered]), and while a hello's wait counts the link's ends
+     * ([expectHello]): the relink's close is wholly before a wait or after it,
+     * so it never ends one unanswered, which RfedBackup would take for home
+     * down (RFed.md §7.3).
+     */
+    private val relinkGate = Any()
 
     /**
      * Follow [nodeHex]'s rfed.link status as [owner] (one handler per owner,
@@ -226,10 +239,18 @@ object RfedLink {
     internal fun expectHello(nodeHex: String): HelloWait? {
         val node = normal(nodeHex)
         val dest = destHash(node) ?: return null
-        val wait = HelloWait(ConnectionStateManager.appLinkEndCount(dest))
-        synchronized(helloWaits) { helloWaits.getOrPut(node) { mutableListOf() }.add(wait) }
-        return wait
+        // Counted under the gate: a relink's close ([unanswered]) is an end
+        // before this wait or none of its own.
+        return synchronized(relinkGate) {
+            val wait = HelloWait(ConnectionStateManager.appLinkEndCount(dest))
+            synchronized(helloWaits) { helloWaits.getOrPut(node) { mutableListOf() }.add(wait) }
+            wait
+        }
     }
+
+    /** Whether a hello said at [node] waits for its answer (RfedHello.say). */
+    private fun helloUnanswered(node: String): Boolean =
+        synchronized(helloWaits) { helloWaits[node].orEmpty().any { !it.answer.isCompleted } }
 
     /** [wait] is done with. */
     internal fun stopExpecting(nodeHex: String, wait: HelloWait) {
@@ -308,15 +329,86 @@ object RfedLink {
 
     /**
      * A request on [nodeHex]'s rfed.link. Returns the answer's bytes, or null
-     * when the link or the request failed inside the 5 s budget.
+     * when the link or the request failed, or no answer came, inside the 5 s
+     * budget. No answer on home's link links home again, once ([unanswered]).
      */
     suspend fun request(app: RetichatApp, nodeHex: String, path: String, payload: ByteArray): ByteArray? {
         val dest = ensure(app, nodeHex) ?: return null
-        val answer = ConnectionStateManager.appLinkSend(dest, "rfed", "link", path, payload)
+        val reply = ConnectionStateManager.appLinkRequest(dest, "rfed", "link", path, payload)
+        val answer = (reply as? ConnectionStateManager.AppLinkReply.Answered)?.bytes
         // An answer is hearing from the node: for home, the `since` of a switch over (§7.3).
         if (answer != null) RfedBackup.heard(app, nodeHex)
+        // An answer ends a relink's mark; no answer on home's link links home again, once (HomeRelink).
+        afterReply(app, normal(nodeHex), dest, path, reply)
         closeIfIdle(nodeHex, dest)
         return answer
+    }
+
+    /**
+     * What a request's [reply] means for [node]'s link ([HomeRelink]): an
+     * answer ends the mark a relink gave the link it opened (the hello's
+     * answer comes to [heardHello], never here, so it ends none); no answer
+     * within the request's own timeout is [unanswered]. A failure is handled
+     * as before.
+     */
+    private suspend fun afterReply(app: RetichatApp, node: String, dest: ByteArray, path: String, reply: ConnectionStateManager.AppLinkReply) {
+        when (reply) {
+            is ConnectionStateManager.AppLinkReply.Answered -> if (relink.answered(node, reply.generation)) {
+                Log.i(TAG, "${node.take(8)}: $path answered on the link opened after a request went unanswered: " +
+                    "a request unanswered there links home again")
+            }
+            // Its close is a call into the stack: not on the caller's thread.
+            is ConnectionStateManager.AppLinkReply.Unanswered ->
+                withContext(Dispatchers.IO) { unanswered(app, node, dest, path, reply.generation) }
+            ConnectionStateManager.AppLinkReply.Failed -> Unit
+        }
+    }
+
+    /**
+     * [path], sent on [node]'s link of generation [sentOn], got no answer
+     * within its own timeout ([HomeRelink]; James, 2026-11-30: "Yes, fix
+     * them"). On home's link, while home is the node in use, the link is
+     * closed and home linked again, once, on this event: the next link says
+     * its hello as every new one does, and nothing is sent again. The look for
+     * a hello waiting there and the close are one step under [relinkGate], so
+     * this close never ends a hello's wait unanswered: what a hello's outcome
+     * means for the backup (RfedBackup, RFed.md §7.3) stays its own link's.
+     */
+    private suspend fun unanswered(app: RetichatApp, node: String, dest: ByteArray, path: String, sentOn: Long) {
+        val home = RfedBackup.home(app)
+        val homeInUse = RfedBackup.nodeInUse(app) == home
+        val decision = synchronized(relinkGate) {
+            relink.unanswered(
+                node = node,
+                home = home,
+                homeInUse = homeInUse,
+                sentOn = sentOn,
+                current = ConnectionStateManager.appLinkEndCount(dest),
+                up = ConnectionStateManager.appLinkStatus(dest) == RetichatBridge.AppLinkStatus.ACTIVE,
+                helloWaits = helloUnanswered(node),
+            ).also {
+                if (it == HomeRelink.Decision.RELINK) {
+                    // Its end (NONE) is counted as the close returns: the link opened next is the marked one.
+                    ConnectionStateManager.closeAppLink(dest)
+                    relink.relinked(node, ConnectionStateManager.appLinkEndCount(dest))
+                }
+            }
+        }
+        val what = "${node.take(8)}: $path got no answer within its timeout"
+        when (decision) {
+            HomeRelink.Decision.RELINK -> {
+                Log.w(TAG, "$what on home's link: the link is closed and home linked again, once; the request is not sent again")
+                ensure(app, node)
+            }
+            HomeRelink.Decision.NOT_HOME -> Log.i(TAG, "$what; not home's link: handled as before")
+            HomeRelink.Decision.BACKUP_SERVES -> Log.i(TAG, "$what on home's link while the backup serves: handled as before")
+            HomeRelink.Decision.RELINKING -> Log.i(TAG, "$what on the link already closed for one unanswered before it: home is linked again once")
+            HomeRelink.Decision.GONE -> Log.i(TAG, "$what on a link that has ended since: nothing to close")
+            HomeRelink.Decision.MARKED -> Log.w(TAG, "$what on the link opened after one went unanswered: " +
+                "not linked again (handled as before) until a request there is answered")
+            HomeRelink.Decision.HELLO_WAITS -> Log.i(TAG, "$what while a hello said there waits for its answer: " +
+                "that answer decides (§7.3); the link is not closed under it")
+        }
     }
 
     /**
@@ -395,6 +487,7 @@ object RfedLink {
             wait.ended.complete(Unit)
         }
         connectionJudged.set(false)
+        relink.reset()
     }
 
     /** A fresh link is ACTIVE (its hello accepted): the carrier, and the posts that waited for a link. */

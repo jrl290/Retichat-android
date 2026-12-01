@@ -74,6 +74,41 @@ object ConnectionStateManager {
         return RequestOpenMode.NONE
     }
 
+    /**
+     * What came of a request on an APP_LINK ([appLinkRequest]). A link is
+     * named by its `generation`: how many times the destination's link had
+     * ended when the request went on it ([appLinkEndCount]); a link ends
+     * before the next one opens (HomeRelink).
+     */
+    sealed interface AppLinkReply {
+        /** Answered on the link of [generation]: [bytes], the answer. */
+        class Answered(val bytes: ByteArray?, val generation: Long) : AppLinkReply
+
+        /**
+         * Sent on the link of [generation], and no answer came within the
+         * request's own deadline: the 5 s of a fast route
+         * ([RetichatBridge.AppLinkRequestStatus.TIMEOUT]).
+         */
+        class Unanswered(val generation: Long) : AppLinkReply
+
+        /** Not sent (no router, no link up within the 5 s, not queued), or failed: its own failure, or its link closed. */
+        data object Failed : AppLinkReply
+    }
+
+    /**
+     * The reply a request's outcome [status] gives
+     * ([RetichatBridge.AppLinkRequestStatus]), sent on the link of
+     * [generation]. Without a [deadline] of the caller's (a slow route's
+     * request) nothing is unanswered: no clock of ours runs.
+     */
+    internal fun replyOf(status: Int, bytes: ByteArray?, generation: Long, deadline: Boolean = true): AppLinkReply =
+        when (status) {
+            RetichatBridge.AppLinkRequestStatus.RESPONSE -> AppLinkReply.Answered(bytes, generation)
+            RetichatBridge.AppLinkRequestStatus.TIMEOUT ->
+                if (deadline) AppLinkReply.Unanswered(generation) else AppLinkReply.Failed
+            else -> AppLinkReply.Failed
+        }
+
     private val scope: CoroutineScope =
         CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val stateMutex = Mutex()
@@ -379,6 +414,12 @@ object ConnectionStateManager {
      * Requests take turns, one at a time per node, so a burst can't flood the
      * route.  One still waiting its turn when the link goes down fails with
      * it; the next request opens a fresh link.
+     *
+     * Nothing here is unanswered ([AppLinkReply.Unanswered]): with no clock of
+     * ours, a request's own failure already tears its link down
+     * (AppLinks::request_failed) and the next request links again, so a
+     * request unanswered on home's link links home again only on a fast route
+     * (HomeRelink).
      */
     private suspend fun slowRouteSend(
         rh: Long,
@@ -387,7 +428,7 @@ object ConnectionStateManager {
         aspectsCsv: String,
         path: String,
         payload: ByteArray,
-    ): ByteArray? {
+    ): AppLinkReply {
         val key = destHash.toHex()
         // Counted while it holds or waits for its turn ([slowRouteIdle]).
         slowRouteWaiting.merge(key, 1, Int::plus)
@@ -397,23 +438,22 @@ object ConnectionStateManager {
             return turn.withLock {
                 if ((appLinkDowns[key] ?: 0L) != downsBefore) {
                     Log.i(TAG, "slow route to ${key.take(8)}: link went down while $path waited its turn")
-                    return@withLock null
+                    return@withLock AppLinkReply.Failed
                 }
                 RetichatBridge.appLinkOpenPersistent(rh, destHash, app, aspectsCsv)
-                if (!awaitAppLinkSettled(destHash)) return@withLock null
-                suspendCoroutine { cont ->
+                if (!awaitAppLinkSettled(destHash)) return@withLock AppLinkReply.Failed
+                // The link the request goes on (HomeRelink), read once it is up.
+                val generation = appLinkEndCount(destHash)
+                suspendCoroutine<AppLinkReply> { cont ->
                     val ok = RetichatBridge.appLinkRequestAsync(
                         rh, destHash, path, payload, /* timeoutSecs = none */ 0.0,
                         object : AppLinkRequestCallback {
                             override fun onResult(status: Int, bytes: ByteArray?) {
-                                when (status) {
-                                    RetichatBridge.AppLinkRequestStatus.RESPONSE -> cont.resume(bytes)
-                                    else -> cont.resume(null)
-                                }
+                                cont.resume(replyOf(status, bytes, generation, deadline = false))
                             }
                         },
                     )
-                    if (!ok) cont.resume(null)
+                    if (!ok) cont.resume(AppLinkReply.Failed)
                 }
             }
         } finally {
@@ -435,18 +475,19 @@ object ConnectionStateManager {
      * not retain ownership of the outbound link.
      * // NEVER REMOVE EVER — see DESIGN_PRINCIPLES.md §1
      *
-     * Returns the response bytes, or `null` if readiness or the request
-     * itself failed inside the 5 s budget.
+     * Returns what came of it ([AppLinkReply]): the answer, no answer within
+     * the 5 s budget (a held link on a fast route), or a failure: readiness or
+     * the request itself failed inside the budget.
      */
-    suspend fun appLinkSend(
+    suspend fun appLinkRequest(
         destHash: ByteArray,
         app: String,
         aspectsCsv: String,
         path: String,
         payload: ByteArray,
-    ): ByteArray? = withContext(Dispatchers.IO) {
+    ): AppLinkReply = withContext(Dispatchers.IO) {
         val rh = routerHandle
-        if (rh == 0L) return@withContext null
+        if (rh == 0L) return@withContext AppLinkReply.Failed
 
         val usePersistentLink = prefersPersistentAppLink(app, aspectsCsv)
         if (usePersistentLink &&
@@ -470,11 +511,14 @@ object ConnectionStateManager {
         }
         // Wait up to 5 s for ACTIVE — via status callback, not polling.
         // // NEVER REMOVE EVER — see DESIGN_PRINCIPLES.md §1
-        if (!awaitAppLinkActive(destHash, timeoutMs = 5_000L)) return@withContext null
+        if (!awaitAppLinkActive(destHash, timeoutMs = 5_000L)) return@withContext AppLinkReply.Failed
+
+        // The link the request goes on (HomeRelink), read once it is ACTIVE.
+        val generation = appLinkEndCount(destHash)
 
         if (!usePersistentLink) {
             val identityHandle = StackRuntime.identityHandle
-            if (identityHandle == 0L) return@withContext null
+            if (identityHandle == 0L) return@withContext AppLinkReply.Failed
             @Suppress("DEPRECATION")
             val response = RetichatBridge.linkRequest(
                 destHash,
@@ -485,7 +529,7 @@ object ConnectionStateManager {
                 payload,
                 5.0,
             )
-            return@withContext response
+            return@withContext if (response != null) AppLinkReply.Answered(response, generation) else AppLinkReply.Failed
         }
 
         // Async request — suspends until response/failed/timeout via the
@@ -496,16 +540,25 @@ object ConnectionStateManager {
                 rh, destHash, path, payload, /* timeoutSecs = */ 5.0,
                 object : AppLinkRequestCallback {
                     override fun onResult(status: Int, bytes: ByteArray?) {
-                        when (status) {
-                            RetichatBridge.AppLinkRequestStatus.RESPONSE -> cont.resume(bytes)
-                            else -> cont.resume(null)
-                        }
+                        cont.resume(replyOf(status, bytes, generation))
                     }
                 },
             )
-            if (!ok) cont.resume(null)
+            if (!ok) cont.resume(AppLinkReply.Failed)
         }
     }
+
+    /**
+     * [appLinkRequest]'s answer: the response bytes, or `null` if readiness or
+     * the request itself failed, or no answer came, inside the 5 s budget.
+     */
+    suspend fun appLinkSend(
+        destHash: ByteArray,
+        app: String,
+        aspectsCsv: String,
+        path: String,
+        payload: ByteArray,
+    ): ByteArray? = (appLinkRequest(destHash, app, aspectsCsv, path, payload) as? AppLinkReply.Answered)?.bytes
 
     /** Prime an APP_LINK so services can wait for ACTIVE without owning a request handle. */
     fun primeAppLink(destHash: ByteArray, app: String, aspectsCsv: String) {
