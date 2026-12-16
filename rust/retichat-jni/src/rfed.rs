@@ -455,27 +455,6 @@ pub extern "system" fn Java_com_newendian_retichat_bridge_RetichatBridge_nativeR
     }
 }
 
-/// `nativeRfedAnnounceWake(alias: Long, interfaces: String?): Int` (one name a line; null: all up)
-#[no_mangle]
-pub extern "system" fn Java_com_newendian_retichat_bridge_RetichatBridge_nativeRfedAnnounceWake(
-    mut env: JNIEnv,
-    _class: JClass,
-    alias: jlong,
-    interfaces: JString,
-) -> jint {
-    let Some(address) = identity(alias).and_then(|alias| rfed_app::wake_address(&alias)) else {
-        return fail("invalid alias handle", -1);
-    };
-    let names: Vec<String> = match optional_jstring(&mut env, &interfaces) {
-        Some(lines) => lines.lines().map(str::to_owned).collect(),
-        None => reticulum_rust::transport::Transport::online_interface_names(),
-    };
-    match AppLinks::announce_held(&address, None, &names) {
-        Ok(count) => count as jint,
-        Err(e) => fail(e, -1),
-    }
-}
-
 /// `nativeRfedBridgeToken(bridge: ByteArray, alias: Long, token: String?, environment: String?, callback: RfedJsonCallback): Int`
 /// (`token` null: `/unregister`)
 #[no_mangle]

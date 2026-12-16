@@ -301,12 +301,6 @@ object UserPreferences {
         prefs(context).edit().putBoolean("rfed_old_node_told", told).apply()
     }
 
-    /** When the wake address was last announced through the radios (§6.5: once a day at most), ms since 1970. */
-    fun getWakeAnnouncedAt(context: Context): Long = prefs(context).getLong("rfed_wake_announced_at", 0L)
-    fun setWakeAnnouncedAt(context: Context, at: Long) {
-        prefs(context).edit().putLong("rfed_wake_announced_at", at).apply()
-    }
-
     /**
      * When this device last handed [node] a Distro announce (§5.2), ms since 1970. A new key with
      * the version that stamps the announce, so each node is handed one at its next hello. The old

@@ -530,7 +530,6 @@ object RetichatBridge {
     external fun nativeRfedWakeAddress(alias: Long): String?
     external fun nativeRfedOpenWake(alias: Long, encrypted: ByteArray, home: ByteArray): String?
     external fun nativeRfedHostWake(alias: Long, home: ByteArray, callback: RfedJsonCallback): Int
-    external fun nativeRfedAnnounceWake(alias: Long, interfaces: String?): Int
     external fun nativeRfedBridgeToken(bridge: ByteArray, alias: Long, token: String?, environment: String?, callback: RfedJsonCallback): Int
     external fun nativeRfedOldTokenRemoval(bridge: ByteArray, apple: Boolean, device: ByteArray, callback: RfedFlagCallback): Int
     external fun nativeRfedOnPropagationHeard(callback: RfedJsonCallback): Int

@@ -143,13 +143,9 @@ object RfedProtocol {
     fun openWake(alias: Long, encrypted: ByteArray, home: List<ByteArray>): JSONObject? =
         json(RetichatBridge.nativeRfedOpenWake(alias, encrypted, home.fold(ByteArray(0)) { a, b -> a + b }))
 
-    /** Host the wake address under [alias], proving every packet that reaches it (§6.5). */
+    /** Host the wake address under [alias], announced every 65 minutes, proving every packet that reaches it (§6.5). */
     fun hostWake(alias: Long, home: List<ByteArray>, onWake: (String) -> Unit): Boolean =
         RetichatBridge.nativeRfedHostWake(alias, home.fold(ByteArray(0)) { a, b -> a + b }, RfedJsonCallback { onWake(it) }) == 0
-
-    /** Announce the wake address on [interfaces] (null: every one up); how many it went on. */
-    fun announceWake(alias: Long, interfaces: List<String>?): Int =
-        RetichatBridge.nativeRfedAnnounceWake(alias, interfaces?.joinToString("\n"))
 
     /**
      * `/register [token, env]` (or `/unregister` with no [token]) at the push

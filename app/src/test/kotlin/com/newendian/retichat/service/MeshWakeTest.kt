@@ -131,9 +131,6 @@ class MeshWakeTest {
             member(rust, "fn Java_com_newendian_retichat_bridge_RetichatBridge_nativeRfedOpenWake(")
                 .contains("rfed_app::open_wake(&alias, &jbytes_to_vec(&env, &encrypted), &addresses(&env, &home))"),
         )
-        val announce = member(rust, "fn Java_com_newendian_retichat_bridge_RetichatBridge_nativeRfedAnnounceWake(")
-        assertTrue("announced with no app_data", announce.contains("AppLinks::announce_held(&address, None, &names)"))
-        assertTrue("on every interface up when none is named", announce.contains("Transport::online_interface_names()"))
 
         assertTrue(bridge.contains("external fun nativeRfedHostWake(alias: Long, home: ByteArray, callback: RfedJsonCallback): Int"))
         assertTrue(bridge.contains("fun interface RfedJsonCallback {\n    fun onJson(json: String)"))
@@ -152,8 +149,8 @@ class MeshWakeTest {
         val host = member(registrar, "fun hostWake(app: RetichatApp, onWake: (String) -> Unit) {")
         assertTrue("once a run, under the alias", host.contains("if (hostedWake != null || alias == 0L) return"))
         assertTrue(
-            "hosted for the home node, then announced when it has not been in the last day (§6.5)",
-            ordered(host, listOf("RfedProtocol.hostWake(alias, home, onWake)", "hostedWake = wakeAddress()", "24 * 3600 * 1000L", "RfedProtocol.announceWake(alias, null)")),
+            "hosted for the home node (§6.5)",
+            ordered(host, listOf("RfedProtocol.hostWake(alias, home, onWake)", "hostedWake = wakeAddress()")),
         )
         assertTrue(
             "its relay with no bridge goes at once when the hello is in and does not list it",

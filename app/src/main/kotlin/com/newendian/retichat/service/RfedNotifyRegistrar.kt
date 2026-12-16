@@ -206,11 +206,10 @@ object RfedNotifyRegistrar {
     /**
      * Host the wake address with a mesh radio set up: proving every packet
      * that reaches it, each wake opened with the alias and handed to [onWake].
-     * Announced through the radios when it has not been in the last day. Its
-     * relay with no bridge then goes to the node in use by the hello's
-     * differences, or at once when the hello is in; the backup follows in
-     * step (§7.1). A wake from home or the backup is acted on (§7.3; the
-     * stack names the node, RfedBackup.nodeNamed).
+     * app-links announces it every 65 minutes. Its relay with no bridge then
+     * goes to the node in use by the hello's differences, or at once when the
+     * hello is in; the backup follows in step (§7.1). A wake from home or the
+     * backup is acted on (§7.3; the stack names the node, RfedBackup.nodeNamed).
      */
     fun hostWake(app: RetichatApp, onWake: (String) -> Unit) {
         val alias = aliasHandle
@@ -221,11 +220,6 @@ object RfedNotifyRegistrar {
             return
         }
         hostedWake = wakeAddress()
-        if (System.currentTimeMillis() - UserPreferences.getWakeAnnouncedAt(app) >= 24 * 3600 * 1000L) {
-            val went = RfedProtocol.announceWake(alias, null)
-            if (went > 0) UserPreferences.setWakeAnnouncedAt(app, System.currentTimeMillis())
-            Log.i(MeshWake.TAG, "wake address announced on $went interface(s)")
-        }
         Log.i(MeshWake.TAG, "wake address ${hostedWake?.toHex()?.take(8) ?: "?"} hosted")
         RfedBackup.registrationsChanged(app, "a relay with no bridge")
         val node = RfedBackup.nodeInUse(app)
