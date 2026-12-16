@@ -127,7 +127,7 @@ object RfedDistroClient {
         }
         val dayGone = System.currentTimeMillis() - UserPreferences.getDistroAnnouncedAt(context, at) >= 24 * 3600 * 1000L
         if (!holdsAnnounce || dayGone) {
-            ok = publishAnnounce(context, at, distro) && ok
+            ok = announceWithoutWaiting(context, at, distro) && ok
         } else if (inUse) {
             _status.value = _status.value.copy(announced = true)
         }
@@ -174,7 +174,7 @@ object RfedDistroClient {
                 _status.value = _status.value.copy(registered = true, lastError = null)
             }
             Log.i(TAG, "registered device with RFed at ${at.take(8)} (distro=${DistroManager.deliveryHashHex})")
-            val announced = publishAnnounce(context, at, distro)
+            val announced = announceWithoutWaiting(context, at, distro)
             if (!atHello) {
                 // Whatever waits for a Distro just adopted: the announce's answer
                 // is the readiness event (DESIGN_PRINCIPLES.md §5, §7).
@@ -215,6 +215,10 @@ object RfedDistroClient {
             Log.w(TAG, "announce payload: ${RetichatBridge.lastError()}")
             return false
         }
+        if (DistroManager.identityHandle != distro) {
+            Log.i(TAG, "announce dropped: the Distro changed while its network stamp was made")
+            return false
+        }
         val app = context.applicationContext as? RetichatApp ?: return false
         val resp = RfedLink.request(app, node, "/distro/announce", payload)
         val (ok, reason) = RfedProtocol.accepted("/distro/announce", resp)
@@ -233,6 +237,17 @@ object RfedDistroClient {
             Log.w(TAG, said)
         }
         return ok
+    }
+
+    /**
+     * [publishAnnounce] for a caller with more to do, such as the pulls after a hello. The
+     * Distro's first announce waits seconds for its network stamp, so then it goes by itself,
+     * to the backup node too, and this is false: not handed in yet.
+     */
+    private suspend fun announceWithoutWaiting(context: Context, node: String, distro: Long): Boolean {
+        if (!RfedProtocol.distroAnnounceWaits(distro)) return publishAnnounce(context, node, distro)
+        if (RfedLink.normal(node) == RfedBackup.nodeInUse(context)) republishAnnounce(context)
+        return false
     }
 
     /** Tell RFed this device no longer holds the distro (before forgetting it): `/distro/unregister` [Distro Address] (§5.1). */

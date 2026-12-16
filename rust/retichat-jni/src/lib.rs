@@ -36,6 +36,7 @@ use reticulum_rust::destination::{Destination, DestinationType};
 use reticulum_rust::ffi as rns;
 use reticulum_rust::identity::Identity;
 use reticulum_rust::lxstamper::LXStamper;
+use reticulum_rust::network_stamps::{set_stamping, Stamping};
 use reticulum_rust::transport::Transport;
 
 // ---------------------------------------------------------------------------
@@ -149,6 +150,10 @@ pub extern "system" fn Java_com_newendian_retichat_bridge_RetichatBridge_nativeI
         android_log(&msg);
     });
     android_log("nativeInit: log callback set, calling init");
+
+    // On announces, path requests and link requests: nodes of Reticulum 1.6
+    // drop or refuse those without a network stamp.
+    set_stamping(Stamping::All);
 
     let dir = jstring_to_string(&mut env, &config_dir);
     let result = rns::init(&dir, log_level);

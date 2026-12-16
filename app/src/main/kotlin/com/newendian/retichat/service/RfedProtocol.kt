@@ -119,8 +119,12 @@ object RfedProtocol {
     fun distroRegister(distro: Long, devicePublicKey: ByteArray): ByteArray? =
         RetichatBridge.nativeRfedDistroRegister(distro, devicePublicKey)
 
+    /** Off the main thread: the Distro's first announce waits for its network stamp. */
     fun distroAnnounce(distro: Long, appData: ByteArray?, ratchet: ByteArray?): ByteArray? =
         RetichatBridge.nativeRfedDistroAnnounce(distro, appData, ratchet)
+
+    /** Whether [distroAnnounce] would wait for that stamp. It is being made from then on. */
+    fun distroAnnounceWaits(distro: Long): Boolean = RetichatBridge.nativeRfedDistroAnnounceWaits(distro)
 
     /** The Distro announce's app_data as clients read it (§5.2): the name, and the Distro flag. */
     fun distroAppData(announceName: String): ByteArray? =

@@ -296,6 +296,22 @@ pub extern "system" fn Java_com_newendian_retichat_bridge_RetichatBridge_nativeR
     }
 }
 
+/// `nativeRfedDistroAnnounceWaits(distro: Long): Boolean`: whether the above
+/// would wait now, as the Distro Address has no network stamp yet. It is being
+/// made from then on.
+#[no_mangle]
+pub extern "system" fn Java_com_newendian_retichat_bridge_RetichatBridge_nativeRfedDistroAnnounceWaits(
+    _env: JNIEnv,
+    _class: JClass,
+    distro: jlong,
+) -> jboolean {
+    let Some(distro) = identity(distro) else { return fail("invalid distro handle", 0) };
+    match rfed_app::distro_announce_waits(&distro) {
+        Ok(waits) => waits as jboolean,
+        Err(e) => fail(e, 0),
+    }
+}
+
 /// `nativeRfedDistroSync(message: ByteArray, cost: Int): ByteArray?`
 #[no_mangle]
 pub extern "system" fn Java_com_newendian_retichat_bridge_RetichatBridge_nativeRfedDistroSync(

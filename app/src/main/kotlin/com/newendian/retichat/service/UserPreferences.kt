@@ -307,10 +307,14 @@ object UserPreferences {
         prefs(context).edit().putLong("rfed_wake_announced_at", at).apply()
     }
 
-    /** When this device last handed [node] a Distro announce (§5.2), ms since 1970. */
-    fun getDistroAnnouncedAt(context: Context, node: String): Long = prefs(context).getLong("rfed_distro_announced_$node", 0L)
+    /**
+     * When this device last handed [node] a Distro announce (§5.2), ms since 1970. A new key with
+     * the version that stamps the announce, so each node is handed one at its next hello. The old
+     * key, "rfed_distro_announced_", would have it wait up to a day.
+     */
+    fun getDistroAnnouncedAt(context: Context, node: String): Long = prefs(context).getLong("rfed_distro_announced_stamped_$node", 0L)
     fun setDistroAnnouncedAt(context: Context, node: String, at: Long) {
-        prefs(context).edit().putLong("rfed_distro_announced_$node", at).apply()
+        prefs(context).edit().putLong("rfed_distro_announced_stamped_$node", at).apply()
     }
 
     fun getRfedLxmfPropOverride(context: Context): String =

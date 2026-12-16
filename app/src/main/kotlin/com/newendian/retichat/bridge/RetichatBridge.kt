@@ -523,6 +523,7 @@ object RetichatBridge {
     external fun nativeRfedPostStamp(channel: ByteArray, post: ByteArray, cost: Int): ByteArray?
     external fun nativeRfedDistroRegister(distro: Long, devicePublicKey: ByteArray): ByteArray?
     external fun nativeRfedDistroAnnounce(distro: Long, appData: ByteArray?, ratchet: ByteArray?): ByteArray?
+    external fun nativeRfedDistroAnnounceWaits(distro: Long): Boolean
     external fun nativeRfedDistroAppData(announceName: ByteArray?): ByteArray?
     external fun nativeRfedDistroSync(message: ByteArray, cost: Int): ByteArray?
     external fun nativeRfedNewIdentity(): ByteArray?
