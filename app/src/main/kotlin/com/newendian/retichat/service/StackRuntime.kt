@@ -341,10 +341,15 @@ object StackRuntime {
         if (selfDestHash.isNotEmpty()) {
             // Hand the delivery destination off to Transport's auto-announce
             // daemon: it will announce immediately, on every interface
-            // false→true online transition, and every 30 minutes thereafter,
-            // each held per interface to one announce per 30 minutes.
+            // false→true online transition, and every 65 minutes thereafter,
+            // each held per interface to one announce per 65 minutes. A TCP
+            // connection that was gone for ten minutes is announced on at once
+            // when it returns.
             // Replaces the old "announce once at startup + hope" pattern.
-            if (!RetichatBridge.transportPublishDestination(selfDestHash, 30.0 * 60.0)) {
+            // Over an hour, since Reticulum counts an announce sooner than that
+            // against the address, and after five of those RNS 1.6 makes no
+            // path from the next ones.
+            if (!RetichatBridge.transportPublishDestination(selfDestHash, 65.0 * 60.0)) {
                 Log.e(TAG, "delivery destination not published: ${RetichatBridge.lastError()}")
             }
         }
