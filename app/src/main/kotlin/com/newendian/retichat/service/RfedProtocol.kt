@@ -42,8 +42,10 @@ object RfedProtocol {
         /** The cost of a post the node announces (null: none asked). */
         val cost: Int?,
         val backup: Boolean,
-        /** LXMF's cost at the node less its flexibility, from its lxmf.propagation announce (§8). */
+        /** LXMF's cost at the node less its flexibility, from its lxmf.propagation announce: for Distro Sync (§5.5). */
         val lxmfAsks: Int?,
+        /** The stamp of a message left there (§8): never below what LXMF's nodes take from one another on their defaults, so that it gets to them too. */
+        val lxmfStamps: Int?,
         val name: String?,
     )
 
@@ -62,6 +64,7 @@ object RfedProtocol {
             cost = int("cost"),
             backup = o.optBoolean("backup"),
             lxmfAsks = int("lxmf_asks"),
+            lxmfStamps = int("lxmf_stamps"),
             name = if (o.isNull("name")) null else o.optString("name"),
         )
     }

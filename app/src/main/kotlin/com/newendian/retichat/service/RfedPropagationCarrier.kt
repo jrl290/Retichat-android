@@ -14,11 +14,12 @@ import kotlinx.coroutines.launch
  * link, so this device holds one link to the node and none to its
  * `lxmf.propagation`. The carrier itself is app-links' (retichat-jni
  * `rfed_carrier`): it goes on the held link, and the router stamps each upload
- * at the cost the carrier gives, LXMF's cost at the node less its flexibility,
- * read from the node's `lxmf.propagation` announce (§8; 8 at a node of this
- * standard). Until that announce is heard no carrier is set: the path is
- * asked for, and the announce's arrival sets it ([listen]). The iOS app has
- * the same (RfedLink.swift).
+ * at the cost the carrier gives: what the node takes by its
+ * `lxmf.propagation` announce, and never less than 23, so that LXMF's nodes
+ * hand the message on to one another (§8; app-links `PropagationTerms::stamps`).
+ * Until that announce is heard no carrier is set: the path is asked for, and
+ * the announce's arrival sets it ([listen]). The iOS app has the same
+ * (RfedLink.swift).
  *
  * A hello that lists LXMF held for this device at the node in use while no
  * carrier is set there yet (the backup just activated, whose
@@ -91,7 +92,7 @@ object RfedPropagationCarrier {
         val identity = RfedProtocol.bytes(node)?.takeIf { it.size == 16 }
         if (router == 0L || identity == null) return null
         val known = RfedProtocol.node(node)
-        val cost = known?.takeIf { !(it.heard && !it.usable) }?.lxmfAsks
+        val cost = known?.takeIf { !(it.heard && !it.usable) }?.lxmfStamps
         if (cost == null && known?.lxmfAsks == null) {
             // LXMF's terms are read from its announce (§8): asked for here, and
             // its arrival calls this again.

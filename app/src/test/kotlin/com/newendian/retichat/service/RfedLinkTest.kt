@@ -359,10 +359,10 @@ class RfedLinkTest {
             "only the node this device propagates through decides, never a channel's node: the node in use (RFed.md §7.3)",
             carrier.contains("if (node != RfedBackup.nodeInUse(app)) return null"),
         )
-        // Stamped at what the node's lxmf.propagation announce asks less its
-        // flexibility; until that announce is heard none is set: its path is
-        // asked for, and its arrival sets it (nativeRfedOnPropagationHeard).
-        assertTrue(carrier.contains("val cost = known?.takeIf { !(it.heard && !it.usable) }?.lxmfAsks"))
+        // Stamped so that every node on LXMF's defaults takes the message from
+        // another node; until the node's lxmf.propagation announce is heard none is
+        // set: its path is asked for, and its arrival sets it (nativeRfedOnPropagationHeard).
+        assertTrue(carrier.contains("val cost = known?.takeIf { !(it.heard && !it.usable) }?.lxmfStamps"))
         assertTrue(carrier.contains("known?.propagation?.let { RetichatBridge.transportRequestPath(it) }"))
         assertTrue(carrier.contains("RfedProtocol.setCarrier(router, if (cost != null) identity else null, maxOf(0, cost ?: 0))"))
         assertTrue(carrier.contains("RfedProtocol.onPropagationHeard { node -> sync(app, node) }"))

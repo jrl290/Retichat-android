@@ -222,7 +222,7 @@ pub extern "system" fn Java_com_newendian_retichat_bridge_RetichatBridge_nativeR
 
 /// `nativeRfedSetCarrier(router: Long, nodeIdentity: ByteArray?, stampCost: Int): Int`:
 /// the router's LXMF propagation on the held link to that node, each upload
-/// stamped at `stampCost`, the cost the node takes an upload at on the link;
+/// stamped at `stampCost` (`lxmf_stamps` of `nativeRfedNode`);
 /// null removes it. 1 when a carrier reaches a node after the call, 0 when
 /// none, -1 on error.
 #[no_mangle]
