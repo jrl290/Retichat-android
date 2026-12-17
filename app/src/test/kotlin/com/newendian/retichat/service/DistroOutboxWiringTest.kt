@@ -186,6 +186,22 @@ class DistroOutboxWiringTest {
         assertTrue(rust.contains("Transport::add_interface_up_listener("))
     }
 
+    /**
+     * A propagation node set in Settings has no hello to say that messages
+     * wait there, so it is asked each time its link comes up.
+     */
+    @Test
+    fun aPropagationNodeSetInSettingsIsAskedWhenItsLinkComesUp() {
+        val fetch = body(runtime, "private fun fetchFromSetNode() {", "\n    }\n")
+        assertTrue(fetch.contains("if (!PropagationSync.hasOverride(app)) return"))
+        assertTrue(fetch.contains("scope.launch { PropagationSync.runOnce(app) }"))
+        val callback = body(runtime, "private val linkCallback = object : PropagationLinkCallback {", "// ---- What the user's actions owe ----")
+        val active = callback.substringAfter("status == RetichatBridge.AppLinkStatus.ACTIVE && id != null").substringBefore("AppLinkStatus.RECOVERED")
+        assertTrue(active.contains("fetchFromSetNode()"))
+        // A link up before the app listened is its coming-up too.
+        assertTrue(body(runtime, "suspend fun start(context: Context) {", "\n    }\n").contains("fetchFromSetNode()"))
+    }
+
     @Test
     fun aStaleLinksRecoveryIsTheLinkCallbacksRecoveredEventForTheNodesLinkOnly() {
         val callback = body(runtime, "private val linkCallback = object : PropagationLinkCallback {", "// ---- What the user's actions owe ----")

@@ -149,7 +149,23 @@ object DistroOutboxRuntime {
             else Log.e(TAG, "interface events not registered: ${RetichatBridge.lastError()}")
         }
         val held = port?.held()
-        if (held != null && held.active) scope.launch { outbox.onLinkEstablished(held.id) }
+        if (held != null && held.active) {
+            scope.launch { outbox.onLinkEstablished(held.id) }
+            fetchFromSetNode()
+        }
+    }
+
+    /**
+     * The link to the propagation node came up. One set in Settings is asked
+     * now what it holds for this device: no hello says it, as the RFed node's
+     * does ([RfedHello]). The iOS app has the same (ChatRepository.swift,
+     * propagationLinkCameUp).
+     */
+    private fun fetchFromSetNode() {
+        val app = RetichatApp.appInstance ?: return
+        if (!PropagationSync.hasOverride(app)) return
+        Log.i(TAG, "the link to the propagation node is up: fetching what it holds")
+        scope.launch { PropagationSync.runOnce(app) }
     }
 
     /**
@@ -186,6 +202,7 @@ object DistroOutboxRuntime {
             if (status == RetichatBridge.AppLinkStatus.ACTIVE && id != null) {
                 val outbox = box ?: return
                 scope.launch { outbox.onLinkEstablished(id) }
+                fetchFromSetNode()
             }
             // A STALE propagation link that heard the node again is up again: its RECOVERED event.
             if (status == RetichatBridge.AppLinkStatus.RECOVERED && id != null) {
