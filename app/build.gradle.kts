@@ -23,8 +23,8 @@ android {
         // WorkManager asks an expedited worker for getForegroundInfo.
         minSdk = 31
         targetSdk = 36
-        versionCode = 28
-        versionName = "0.2.4"
+        versionCode = 29
+        versionName = "0.2.5"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
